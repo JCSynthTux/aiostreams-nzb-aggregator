@@ -1,0 +1,459 @@
+export type LabelValues = Record<string, string> | readonly string[];
+
+export interface CounterHandle {
+  inc(labels?: LabelValues, value?: number): void;
+}
+
+export interface GaugeHandle {
+  inc(labels?: LabelValues, value?: number): void;
+  dec(labels?: LabelValues, value?: number): void;
+  set(value: number, labels?: LabelValues): void;
+}
+
+export interface HistogramHandle {
+  observe(value: number, labels?: LabelValues): void;
+}
+
+export interface MetricsRegistry {
+  counter(name: string, help: string, labels?: readonly string[]): CounterHandle;
+  gauge(name: string, help: string, labels?: readonly string[]): GaugeHandle;
+  histogram(
+    name: string,
+    help: string,
+    labels?: readonly string[],
+    buckets?: readonly number[],
+  ): HistogramHandle;
+  render(): string;
+  get(name: string, labelValues?: LabelValues): number | undefined;
+}
+
+export const DEFAULT_HISTOGRAM_BUCKETS = [
+  0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30,
+] as const;
+
+type MetricKind = "counter" | "gauge" | "histogram";
+
+interface Series {
+  labels: Record<string, string>;
+  value: number;
+  count: number;
+  sum: number;
+  bucketCounts: number[];
+}
+
+interface MetricFamily {
+  name: string;
+  help: string;
+  kind: MetricKind;
+  labelNames: string[];
+  buckets: number[];
+  series: Map<string, Series>;
+}
+
+function escapeLabelValue(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+}
+
+function escapeHelp(help: string): string {
+  return help.replace(/\\/g, "\\\\").replace(/\n/g, "\\n");
+}
+
+function formatNumber(value: number): string {
+  if (Object.is(value, -0)) {
+    return "0";
+  }
+  return String(value);
+}
+
+function normalizeBuckets(buckets?: readonly number[]): number[] {
+  const source = buckets && buckets.length > 0 ? buckets : DEFAULT_HISTOGRAM_BUCKETS;
+  const finite = source.filter((bucket) => Number.isFinite(bucket) && bucket >= 0);
+  const unique = Array.from(new Set(finite));
+  unique.sort((a, b) => a - b);
+  if (unique.length === 0) {
+    return [...DEFAULT_HISTOGRAM_BUCKETS];
+  }
+  return unique;
+}
+
+function normalizeLabelValues(
+  metricName: string,
+  labelNames: string[],
+  labels: LabelValues | undefined,
+): string[] {
+  if (labelNames.length === 0) {
+    if (labels === undefined) {
+      return [];
+    }
+    if (Array.isArray(labels)) {
+      if (labels.length === 0) {
+        return [];
+      }
+      throw new Error(`Metric ${metricName} does not accept labels`);
+    }
+    if (Object.keys(labels).length === 0) {
+      return [];
+    }
+    throw new Error(`Metric ${metricName} does not accept labels`);
+  }
+
+  if (labels === undefined) {
+    throw new Error(`Metric ${metricName} requires labels: ${labelNames.join(", ")}`);
+  }
+
+  if (Array.isArray(labels)) {
+    if (labels.length !== labelNames.length) {
+      throw new Error(
+        `Metric ${metricName} expects ${labelNames.length} label value(s), received ${labels.length}`,
+      );
+    }
+    return labels.map((value) => String(value));
+  }
+
+  const record = labels as Record<string, string>;
+  for (const key of Object.keys(record)) {
+    if (!labelNames.includes(key)) {
+      throw new Error(`Metric ${metricName} does not support label "${key}"`);
+    }
+  }
+  return labelNames.map((name) => {
+    if (!(name in record)) {
+      throw new Error(`Metric ${metricName} is missing label "${name}"`);
+    }
+    return String(record[name]);
+  });
+}
+
+function seriesKey(labelNames: string[], values: string[]): string {
+  if (labelNames.length === 0) {
+    return "[]";
+  }
+  return JSON.stringify(values);
+}
+
+function labelsToRecord(labelNames: string[], values: string[]): Record<string, string> {
+  const record: Record<string, string> = {};
+  for (let index = 0; index < labelNames.length; index += 1) {
+    record[labelNames[index]] = values[index];
+  }
+  return record;
+}
+
+function createSeries(labels: Record<string, string>, bucketCount: number): Series {
+  return {
+    labels,
+    value: 0,
+    count: 0,
+    sum: 0,
+    bucketCounts: new Array<number>(bucketCount).fill(0),
+  };
+}
+
+export function createRegistry(): MetricsRegistry {
+  const families = new Map<string, MetricFamily>();
+
+  function registerFamily(
+    kind: MetricKind,
+    name: string,
+    help: string,
+    labelNames: readonly string[] = [],
+    buckets?: readonly number[],
+  ): MetricFamily {
+    const existing = families.get(name);
+    if (existing) {
+      const sameLabels =
+        existing.labelNames.length === labelNames.length &&
+        existing.labelNames.every((label, index) => label === labelNames[index]);
+      if (existing.kind !== kind || !sameLabels) {
+        throw new Error(`Metric ${name} is already registered with a different shape`);
+      }
+      return existing;
+    }
+
+    const normalizedLabelNames = [...labelNames];
+    const normalizedBuckets = kind === "histogram" ? normalizeBuckets(buckets) : [];
+    const family: MetricFamily = {
+      name,
+      help,
+      kind,
+      labelNames: normalizedLabelNames,
+      buckets: normalizedBuckets,
+      series: new Map<string, Series>(),
+    };
+    if (normalizedLabelNames.length === 0) {
+      family.series.set("[]", createSeries({}, normalizedBuckets.length + 1));
+    }
+    families.set(name, family);
+    return family;
+  }
+
+  function getOrCreateSeries(family: MetricFamily, labels: LabelValues | undefined): Series {
+    const values = normalizeLabelValues(family.name, family.labelNames, labels);
+    const key = seriesKey(family.labelNames, values);
+    let series = family.series.get(key);
+    if (!series) {
+      series = createSeries(
+        labelsToRecord(family.labelNames, values),
+        family.kind === "histogram" ? family.buckets.length + 1 : 0,
+      );
+      family.series.set(key, series);
+    }
+    return series;
+  }
+
+  return {
+    counter(name: string, help: string, labels: readonly string[] = []): CounterHandle {
+      const family = registerFamily("counter", name, help, labels);
+      return {
+        inc(labelValues?: LabelValues, value = 1): void {
+          const series = getOrCreateSeries(family, labelValues);
+          series.value += value;
+        },
+      };
+    },
+
+    gauge(name: string, help: string, labels: readonly string[] = []): GaugeHandle {
+      const family = registerFamily("gauge", name, help, labels);
+      return {
+        inc(labelValues?: LabelValues, value = 1): void {
+          const series = getOrCreateSeries(family, labelValues);
+          series.value += value;
+        },
+        dec(labelValues?: LabelValues, value = 1): void {
+          const series = getOrCreateSeries(family, labelValues);
+          series.value -= value;
+        },
+        set(value: number, labelValues?: LabelValues): void {
+          const series = getOrCreateSeries(family, labelValues);
+          series.value = value;
+        },
+      };
+    },
+
+    histogram(
+      name: string,
+      help: string,
+      labels: readonly string[] = [],
+      buckets?: readonly number[],
+    ): HistogramHandle {
+      const family = registerFamily("histogram", name, help, labels, buckets);
+      return {
+        observe(value: number, labelValues?: LabelValues): void {
+          const series = getOrCreateSeries(family, labelValues);
+          series.count += 1;
+          series.sum += value;
+          for (let index = 0; index < family.buckets.length; index += 1) {
+            if (value <= family.buckets[index]) {
+              series.bucketCounts[index] += 1;
+            }
+          }
+          series.bucketCounts[family.buckets.length] += 1;
+        },
+      };
+    },
+
+    render(): string {
+      const lines: string[] = [];
+      for (const family of families.values()) {
+        lines.push(`# HELP ${family.name} ${escapeHelp(family.help)}`);
+        lines.push(`# TYPE ${family.name} ${family.kind}`);
+        for (const series of family.series.values()) {
+          const labelPairs = family.labelNames.map(
+            (labelName) => `${labelName}="${escapeLabelValue(series.labels[labelName])}"`,
+          );
+          const formatLabels = (extra?: string): string => {
+            const pairs = extra === undefined ? labelPairs : [...labelPairs, extra];
+            return pairs.length > 0 ? `{${pairs.join(",")}}` : "";
+          };
+
+          if (family.kind === "histogram") {
+            for (let index = 0; index < family.buckets.length; index += 1) {
+              const boundary = family.buckets[index];
+              lines.push(
+                `${family.name}_bucket${formatLabels(`le="${boundary}"`)} ${formatNumber(series.bucketCounts[index])}`,
+              );
+            }
+            lines.push(
+              `${family.name}_bucket${formatLabels('le="+Inf"')} ${formatNumber(series.bucketCounts[family.buckets.length])}`,
+            );
+            lines.push(`${family.name}_sum${formatLabels()} ${formatNumber(series.sum)}`);
+            lines.push(`${family.name}_count${formatLabels()} ${formatNumber(series.count)}`);
+          } else {
+            lines.push(`${family.name}${formatLabels()} ${formatNumber(series.value)}`);
+          }
+        }
+      }
+      return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+    },
+
+    get(name: string, labelValues?: LabelValues): number | undefined {
+      const family = families.get(name);
+      if (!family) {
+        return undefined;
+      }
+      const values = normalizeLabelValues(name, family.labelNames, labelValues);
+      const series = family.series.get(seriesKey(family.labelNames, values));
+      if (!series) {
+        return undefined;
+      }
+      if (family.kind === "histogram") {
+        return series.count;
+      }
+      return series.value;
+    },
+  };
+}
+
+export const UPSTREAM_STATUSES = ["success", "error", "timeout"] as const;
+export type UpstreamStatus = (typeof UPSTREAM_STATUSES)[number];
+
+export const UPSTREAM_ERROR_REASONS = [
+  "timeout",
+  "network",
+  "http_status",
+  "invalid_response",
+] as const;
+export type UpstreamErrorReason = (typeof UPSTREAM_ERROR_REASONS)[number];
+
+function assertUpstreamStatus(value: string): asserts value is UpstreamStatus {
+  if (!(UPSTREAM_STATUSES as readonly string[]).includes(value)) {
+    throw new Error(`Unknown upstream status: ${String(value)}`);
+  }
+}
+
+function assertUpstreamErrorReason(value: string): asserts value is UpstreamErrorReason {
+  if (!(UPSTREAM_ERROR_REASONS as readonly string[]).includes(value)) {
+    throw new Error(`Unknown upstream error reason: ${String(value)}`);
+  }
+}
+
+export interface AggregatorMetrics {
+  indexerRequestsTotal: {
+    inc(indexer: string, status: UpstreamStatus): void;
+  };
+  indexerRequestDurationSeconds: {
+    observe(indexer: string, seconds: number): void;
+  };
+  indexerErrorsTotal: {
+    inc(indexer: string, reason: UpstreamErrorReason): void;
+  };
+  activeUpstreamRequests: {
+    inc(indexer: string): void;
+    dec(indexer: string): void;
+  };
+  searchResultsTotal: {
+    inc(indexer: string, value?: number): void;
+  };
+  grabsTotal: {
+    inc(indexer: string): void;
+  };
+  grabDurationSeconds: {
+    observe(indexer: string, seconds: number): void;
+  };
+  searchesTotal: {
+    inc(): void;
+  };
+  searchDurationSeconds: {
+    observe(seconds: number): void;
+  };
+}
+
+export function createAggregatorMetrics(registry: MetricsRegistry): AggregatorMetrics {
+  const indexerRequests = registry.counter(
+    "aggregator_indexer_requests_total",
+    "Total upstream indexer requests by indexer and outcome.",
+    ["indexer", "status"],
+  );
+  const indexerRequestDuration = registry.histogram(
+    "aggregator_indexer_request_duration_seconds",
+    "Upstream indexer request duration in seconds.",
+    ["indexer"],
+    DEFAULT_HISTOGRAM_BUCKETS,
+  );
+  const indexerErrors = registry.counter(
+    "aggregator_indexer_errors_total",
+    "Total upstream indexer errors by indexer and reason.",
+    ["indexer", "reason"],
+  );
+  const activeUpstream = registry.gauge(
+    "aggregator_active_upstream_requests",
+    "Number of currently in-flight upstream indexer requests.",
+    ["indexer"],
+  );
+  const searchResults = registry.counter(
+    "aggregator_search_results_total",
+    "Total parsed upstream search results by indexer before deduplication.",
+    ["indexer"],
+  );
+  const grabs = registry.counter(
+    "aggregator_grabs_total",
+    "Total successful NZB grabs by indexer.",
+    ["indexer"],
+  );
+  const grabDuration = registry.histogram(
+    "aggregator_grab_duration_seconds",
+    "NZB grab fetch-to-stream duration in seconds.",
+    ["indexer"],
+    DEFAULT_HISTOGRAM_BUCKETS,
+  );
+  const searches = registry.counter("aggregator_searches_total", "Total accepted client searches.");
+  const searchDuration = registry.histogram(
+    "aggregator_search_duration_seconds",
+    "Total client search duration in seconds.",
+    [],
+    DEFAULT_HISTOGRAM_BUCKETS,
+  );
+
+  return {
+    indexerRequestsTotal: {
+      inc(indexer: string, status: UpstreamStatus): void {
+        assertUpstreamStatus(status);
+        indexerRequests.inc([indexer, status]);
+      },
+    },
+    indexerRequestDurationSeconds: {
+      observe(indexer: string, seconds: number): void {
+        indexerRequestDuration.observe(seconds, [indexer]);
+      },
+    },
+    indexerErrorsTotal: {
+      inc(indexer: string, reason: UpstreamErrorReason): void {
+        assertUpstreamErrorReason(reason);
+        indexerErrors.inc([indexer, reason]);
+      },
+    },
+    activeUpstreamRequests: {
+      inc(indexer: string): void {
+        activeUpstream.inc([indexer]);
+      },
+      dec(indexer: string): void {
+        activeUpstream.dec([indexer]);
+      },
+    },
+    searchResultsTotal: {
+      inc(indexer: string, value = 1): void {
+        searchResults.inc([indexer], value);
+      },
+    },
+    grabsTotal: {
+      inc(indexer: string): void {
+        grabs.inc([indexer]);
+      },
+    },
+    grabDurationSeconds: {
+      observe(indexer: string, seconds: number): void {
+        grabDuration.observe(seconds, [indexer]);
+      },
+    },
+    searchesTotal: {
+      inc(): void {
+        searches.inc();
+      },
+    },
+    searchDurationSeconds: {
+      observe(seconds: number): void {
+        searchDuration.observe(seconds);
+      },
+    },
+  };
+}

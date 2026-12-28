@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun test
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker buildx build --load -t agg:ci .
+      - name: Smoke test container
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          chmod 755 "$tmp"
+          mkdir -p "$tmp/config" "$tmp/secrets"
+          chmod 755 "$tmp/config" "$tmp/secrets"
+          cat > "$tmp/config/config.yaml" <<'EOF'
+          server:
+            port: 8080
+            name: CI Smoke Test
+            publicBaseUrl: http://127.0.0.1:18080
+          aggregator:
+            maxResults: 100
+          indexers:
+            - name: alpha
+              url: https://alpha.example
+          EOF
+          cat > "$tmp/secrets/secrets.yaml" <<'EOF'
+          auth:
+            apiKeys:
+              - ci-smoke-client-key
+          grabSecret: ci-smoke-grab-secret-that-is-at-least-32-chars
+          indexers:
+            - name: alpha
+              apiKey: ci-smoke-upstream-key
+          EOF
+          chmod 644 "$tmp/config/config.yaml" "$tmp/secrets/secrets.yaml"
+          cleanup() {
+            docker rm -f agg-smoke >/dev/null 2>&1 || true
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+          docker run -d --name agg-smoke --read-only \
+            -e PORT=18080 \
+            -p 18080:18080 \
+            -v "$tmp/config:/config:ro" \
+            -v "$tmp/secrets:/secrets:ro" \
+            agg:ci
+          for _ in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/healthz || true)"
+            if [ "$code" = "200" ]; then
+              break
+            fi
+            sleep 1
+          done
+          for path in healthz readyz metrics; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/$path")"
+            echo "$path -> $code"
+            test "$code" = "200"
+          done
+          code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/api?t=caps&apikey=ci-smoke-client-key")"
+          echo "api caps -> $code"
+          test "$code" = "200"
+          curl -fsS http://127.0.0.1:18080/metrics | grep -q "aggregator_searches_total"
+          curl -fsS "http://127.0.0.1:18080/api?t=caps&apikey=ci-smoke-client-key" | grep -q "<caps"
+          uid="$(docker run --rm --entrypoint id agg:ci -u)"
+          echo "runtime uid: $uid"
+          test "$uid" != "0"

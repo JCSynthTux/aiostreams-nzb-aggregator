@@ -1,0 +1,134 @@
+# aiostreams-nzb-aggregator configuration example
+#
+# Copy to config.yaml (or any path set via CONFIG_PATH) and edit.
+# Non-secret settings live here; client API keys, the grab secret, and
+# upstream indexer API keys live in a separate secrets file (see
+# secrets.example.yaml). Upstream API keys are joined to indexers by `name`.
+#
+# Local default path:    ./config.yaml          (CONFIG_PATH unset)
+# Container default:     /config/config.yaml   (set by the image)
+#
+# Changes to this file are only picked up after a restart.
+
+server:
+  # HTTP listen port. Overridden by the PORT environment variable when set.
+  # Must be an integer from 1 to 65535. Default: 8080.
+  port: 8080
+
+  # Public base URL clients (AIOStreams) use to reach this aggregator.
+  # Must be an absolute http or https URL with no credentials, query, or
+  # fragment. Trailing slashes are removed.
+  #
+  # Strongly recommended: set this in every reverse proxy / TLS deployment.
+  # Enclosure (grab) URLs are built from this value. When unset, the aggregator
+  # derives the origin from the request scheme and Host header and IGNORES
+  # X-Forwarded-Proto / X-Forwarded-Host, so TLS-terminating proxies can emit
+  # http:// links or mixed-content failures. A warning is logged at startup
+  # when unset. Example: https://nzb.example.com
+  publicBaseUrl: https://nzb.example.com
+
+  # Server title advertised in the Newznab `t=caps` document and used as the
+  # RSS channel title. Must be a non-empty string.
+  # Default: aiostreams-nzb-aggregator.
+  name: aiostreams-nzb-aggregator
+
+aggregator:
+  # Default timeout for each upstream indexer search request, in milliseconds.
+  # Must be a positive integer. Per-indexer `timeoutMs` overrides this.
+  # The timeout stays armed until the upstream response body is fully read.
+  # Default: 10000.
+  searchTimeoutMs: 10000
+
+  # Maximum merged results a single search may request from upstream.
+  # Must be a positive integer. Client `limit` is clamped so
+  # offset + limit <= maxResults, and upstream requests are widened to
+  # min(offset + limit, maxResults) with offset=0. Also advertised as the
+  # `max` limit in the `t=caps` document.
+  # Default: 1000.
+  maxResults: 1000
+
+  # Lifetime of signed grab (NZB download) links, in hours.
+  # Must be positive (fractions are allowed). Tokens are rejected at or after
+  # expiry. Rotating `grabSecret` also invalidates all outstanding links.
+  # Default: 24.
+  grabLinkTtlHours: 24
+
+  # User-Agent sent to upstream indexers. The inbound client's User-Agent is
+  # never forwarded. Default is a desktop Chrome User-Agent string. Per-indexer
+  # `userAgent` overrides this.
+  upstreamUserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+  # Optional HTTP(S) proxy for all upstream search and grab requests.
+  # Must be empty (absent means direct) or an absolute http/https URL.
+  # Credentials embedded in the URL are supported and never logged.
+  # Example with credentials (use placeholders, never commit real ones):
+  #   proxyUrl: "http://proxyuser:proxypass@proxy.example.com:8080"
+  # Per-indexer `proxyUrl` overrides this; an empty per-indexer `proxyUrl`
+  # forces a direct connection for that indexer.
+  # proxyUrl: ""
+
+# Upstream Newznab indexers. Names must be unique and non-empty. Each enabled
+# indexer MUST have a matching entry with a non-empty `apiKey` in the secrets
+# file (matched by `name`); disabled indexers may omit one. Unmatched secret
+# entries are ignored.
+indexers:
+  # Example 1: a Miatrix-like Newznab indexer (placeholder host).
+  - name: miatrix-example
+    # Absolute http/https base URL of the upstream Newznab API, with no
+    # credentials, query, or fragment. Only the origin (scheme, host, port) is
+    # used; upstream enclosure URLs must share this origin or the result is
+    # dropped.
+    url: https://nzb.example.net
+    # Path appended to `url` for Newznab queries. Must start with `/` and
+    # contain no query, fragment, or whitespace.
+    # Default: /api.
+    apiPath: /api
+    # Whether this indexer participates in searches. Disabled indexers are
+    # skipped and no API key is required for them. Default: true.
+    enabled: true
+    # Optional per-indexer timeout in milliseconds. Falls back to
+    # aggregator.searchTimeoutMs when omitted.
+    # timeoutMs: 8000
+    # Optional per-indexer User-Agent override. Falls back to
+    # aggregator.upstreamUserAgent when omitted.
+    # userAgent: "Mozilla/5.0 (custom)"
+    # Optional per-indexer proxy override. Omit to inherit
+    # aggregator.proxyUrl. Set to an empty string to force a direct connection
+    # for this indexer even when a global proxy is configured.
+    # Example with credentials (placeholders only):
+    #   proxyUrl: "http://proxyuser:proxypass@proxy.example.com:8080"
+    # proxyUrl: ""
+    # Priority used to choose the winning duplicate and to break exact pubDate
+    # ties (lower value wins). Integer; default 100.
+    priority: 10
+    # Category handling for this indexer:
+    #   passthrough (default): send the effective `cat` upstream (the client's
+    #     `cat`, or the default movie/TV category list when omitted).
+    #   strip: omit the `cat` parameter entirely; wins over `catMap`.
+    catMode: passthrough
+    # Optional mapping of incoming Newznab category codes to upstream codes.
+    # Applied to each comma-separated code in the effective `cat`; unmapped
+    # codes pass through unchanged. Keys and values must be non-empty strings.
+    # catMap:
+    #   "2000": "2040"   # e.g. map Movies -> Movies/HD for this indexer
+    #   "5000": "5030"
+  # Example 2: an AltHub-like Newznab indexer (placeholder host).
+  - name: althub-example
+    url: https://api.althub.example.com
+    apiPath: /api
+    enabled: true
+    # This indexer gets a different proxy and User-Agent than the others.
+    proxyUrl: "http://proxyuser:proxypass@proxy.example.com:8080"
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    timeoutMs: 15000
+    priority: 20
+    catMode: passthrough
+    catMap:
+      "2000": "2040"
+      "5000": "5030"
+
+  # Example 3: an indexer that does not support the `cat` parameter at all.
+  # - name: no-categories-example
+  #   url: https://nzb.example.org
+  #   enabled: false
+  #   catMode: strip

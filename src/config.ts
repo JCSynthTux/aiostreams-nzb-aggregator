@@ -1,0 +1,508 @@
+import { readFileSync } from "node:fs";
+import { parse as parseYaml } from "yaml";
+import { z } from "zod";
+import { isLogLevel, type LogLevel } from "./logger";
+
+export { redactPath } from "./logger";
+
+export const DEFAULT_CATS =
+  "2000,2010,2020,2030,2040,2045,2050,2060,5000,5010,5020,5030,5040,5045,5050,5060,5070,5080,5090";
+
+export const DEFAULT_UPSTREAM_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+export const PUBLIC_BASE_URL_UNSET_WARNING =
+  "server.publicBaseUrl is unset; enclosure URLs will use the request Host header";
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+export type CatMode = "passthrough" | "strip";
+
+export interface ResolvedIndexer {
+  name: string;
+  /** Origin of the configured upstream base URL, without a trailing slash. */
+  url: string;
+  apiPath: string;
+  enabled: boolean;
+  timeoutMs: number;
+  userAgent: string;
+  /** `undefined` means direct connection. */
+  proxyUrl: string | undefined;
+  priority: number;
+  catMode: CatMode;
+  catMap: Record<string, string> | undefined;
+  apiKey: string;
+}
+
+export interface RuntimeConfig {
+  server: {
+    port: number;
+    publicBaseUrl?: string;
+    name: string;
+  };
+  aggregator: {
+    searchTimeoutMs: number;
+    maxResults: number;
+    grabLinkTtlHours: number;
+    upstreamUserAgent: string;
+    proxyUrl?: string;
+    defaultCats: string;
+  };
+  indexers: ResolvedIndexer[];
+  auth: {
+    apiKeys: string[];
+  };
+  grabSecret: string;
+  logLevel: LogLevel;
+}
+
+export interface ConfigWarningLogger {
+  warn(msg: string, fields?: Record<string, unknown>): void;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname !== "";
+  } catch {
+    return false;
+  }
+}
+
+function parseUrl(value: string): URL | null {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
+const publicBaseUrlSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) => {
+      if (!isValidHttpUrl(value)) {
+        return false;
+      }
+      const parsed = parseUrl(value);
+      if (!parsed) {
+        return false;
+      }
+      return (
+        parsed.username === "" &&
+        parsed.password === "" &&
+        parsed.search === "" &&
+        parsed.hash === ""
+      );
+    },
+    { message: "must be an absolute http or https URL without credentials, query, or fragment" },
+  );
+
+const proxyUrlSchema = z.string().refine((value) => value === "" || isValidHttpUrl(value), {
+  message: "must be an empty string or an absolute http or https proxy URL",
+});
+
+const indexerUrlSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) => {
+      if (!isValidHttpUrl(value)) {
+        return false;
+      }
+      const parsed = parseUrl(value);
+      if (!parsed) {
+        return false;
+      }
+      return (
+        parsed.username === "" &&
+        parsed.password === "" &&
+        parsed.search === "" &&
+        parsed.hash === ""
+      );
+    },
+    { message: "must be an absolute http or https URL without credentials, query, or fragment" },
+  );
+
+function hasWhitespaceOrControl(value: string): boolean {
+  if (/\s/u.test(value)) {
+    return true;
+  }
+  for (const character of value) {
+    const codePoint = character.codePointAt(0);
+    if (codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const apiPathSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) =>
+      value.startsWith("/") &&
+      !value.includes("?") &&
+      !value.includes("#") &&
+      !hasWhitespaceOrControl(value),
+    { message: "must be a path starting with / and without query, fragment, or whitespace" },
+  );
+
+const nonBlankString = z
+  .string()
+  .refine((value) => value.trim().length > 0, { message: "must be a non-empty string" });
+
+const catMapSchema = z.record(z.string(), z.string()).superRefine((value, ctx) => {
+  for (const [key, mapped] of Object.entries(value)) {
+    if (key.trim().length === 0 || mapped.trim().length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: "catMap keys and values must be non-empty strings",
+      });
+      return;
+    }
+  }
+});
+
+const IndexerSchema = z.object({
+  name: nonBlankString,
+  url: indexerUrlSchema,
+  apiPath: apiPathSchema.default("/api"),
+  enabled: z.boolean().default(true),
+  timeoutMs: z.number().int().positive().optional(),
+  userAgent: nonBlankString.optional(),
+  proxyUrl: proxyUrlSchema.optional(),
+  priority: z.number().int().default(100),
+  catMode: z.enum(["passthrough", "strip"]).default("passthrough"),
+  catMap: catMapSchema.optional(),
+});
+
+const ServerSchema = z.object({
+  port: z.number().int().min(1).max(65535).default(8080),
+  publicBaseUrl: publicBaseUrlSchema.optional(),
+  name: nonBlankString.default("aiostreams-nzb-aggregator"),
+});
+
+const AggregatorSchema = z.object({
+  searchTimeoutMs: z.number().int().positive().default(10000),
+  maxResults: z.number().int().positive().default(1000),
+  grabLinkTtlHours: z.number().positive().default(24),
+  upstreamUserAgent: nonBlankString.default(DEFAULT_UPSTREAM_USER_AGENT),
+  proxyUrl: proxyUrlSchema.optional(),
+});
+
+const ConfigSchema = z.object({
+  server: ServerSchema,
+  aggregator: AggregatorSchema,
+  indexers: z.array(IndexerSchema),
+});
+
+const SecretsSchema = z.object({
+  auth: z.object({
+    apiKeys: z.array(z.string()),
+  }),
+  grabSecret: z.string(),
+  indexers: z.array(
+    z.object({
+      name: z.string(),
+      apiKey: z.string(),
+    }),
+  ),
+});
+
+function formatZodError(label: string, error: z.ZodError): ConfigError {
+  const details = error.issues.slice(0, 8).map((issue) => {
+    const path = issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)";
+    return `${path}: ${issue.message}`;
+  });
+  return new ConfigError(`Invalid ${label}: ${details.join("; ")}`);
+}
+
+function readYamlFile(filePath: string, label: string): unknown {
+  let text: string;
+  try {
+    text = readFileSync(filePath, "utf8");
+  } catch {
+    throw new ConfigError(`Failed to read ${label} file at ${filePath}`);
+  }
+
+  try {
+    return parseYaml(text);
+  } catch {
+    throw new ConfigError(`Failed to parse ${label} file at ${filePath}: invalid YAML`);
+  }
+}
+
+function loadConfigDocument(raw: unknown): z.infer<typeof ConfigSchema> {
+  if (!isRecord(raw)) {
+    throw new ConfigError("Invalid configuration: root document must be a mapping");
+  }
+
+  const normalized = {
+    server: raw.server === undefined ? {} : raw.server,
+    aggregator: raw.aggregator === undefined ? {} : raw.aggregator,
+    indexers: raw.indexers === undefined ? [] : raw.indexers,
+  };
+
+  const parsed = ConfigSchema.safeParse(normalized);
+  if (!parsed.success) {
+    throw formatZodError("configuration", parsed.error);
+  }
+
+  const seenNames = new Set<string>();
+  for (const indexer of parsed.data.indexers) {
+    if (seenNames.has(indexer.name)) {
+      throw new ConfigError(`Duplicate indexer name "${indexer.name}"`);
+    }
+    seenNames.add(indexer.name);
+  }
+
+  return parsed.data;
+}
+
+function loadSecretsDocument(raw: unknown): z.infer<typeof SecretsSchema> {
+  if (!isRecord(raw)) {
+    throw new ConfigError("Invalid secrets: root document must be a mapping");
+  }
+
+  const normalized = {
+    auth: raw.auth,
+    grabSecret: raw.grabSecret,
+    indexers: raw.indexers === undefined ? [] : raw.indexers,
+  };
+
+  const parsed = SecretsSchema.safeParse(normalized);
+  if (!parsed.success) {
+    throw formatZodError("secrets", parsed.error);
+  }
+
+  const secrets = parsed.data;
+  if (secrets.auth.apiKeys.length === 0) {
+    throw new ConfigError("Invalid secrets: auth.apiKeys must contain at least one API key");
+  }
+  if (secrets.auth.apiKeys.some((key) => key.trim().length === 0)) {
+    throw new ConfigError("Invalid secrets: auth.apiKeys must not contain blank client keys");
+  }
+  if (secrets.grabSecret.length < 32) {
+    throw new ConfigError("Invalid secrets: grabSecret must be at least 32 characters");
+  }
+
+  const seenSecretNames = new Set<string>();
+  for (const entry of secrets.indexers) {
+    if (entry.name.trim().length === 0) {
+      throw new ConfigError("Invalid secrets: indexers entries must have a non-empty name");
+    }
+    if (seenSecretNames.has(entry.name)) {
+      throw new ConfigError(`Invalid secrets: duplicate indexer entry for "${entry.name}"`);
+    }
+    seenSecretNames.add(entry.name);
+  }
+
+  return secrets;
+}
+
+function normalizePublicBaseUrl(value: string): string {
+  return value.replace(/\/+$/u, "");
+}
+
+function resolveIndexer(
+  configured: z.infer<typeof IndexerSchema>,
+  aggregator: z.infer<typeof AggregatorSchema>,
+  apiKey: string,
+): ResolvedIndexer {
+  const parsedUrl = new URL(configured.url);
+  const globalProxy =
+    aggregator.proxyUrl === undefined || aggregator.proxyUrl === ""
+      ? undefined
+      : aggregator.proxyUrl;
+  let proxyUrl: string | undefined;
+  if (configured.proxyUrl !== undefined) {
+    proxyUrl = configured.proxyUrl === "" ? undefined : configured.proxyUrl;
+  } else {
+    proxyUrl = globalProxy;
+  }
+
+  return {
+    name: configured.name,
+    url: parsedUrl.origin,
+    apiPath: configured.apiPath,
+    enabled: configured.enabled,
+    timeoutMs: configured.timeoutMs ?? aggregator.searchTimeoutMs,
+    userAgent: configured.userAgent ?? aggregator.upstreamUserAgent,
+    proxyUrl,
+    priority: configured.priority,
+    catMode: configured.catMode,
+    catMap: configured.catMap,
+    apiKey,
+  };
+}
+
+export function warnIfPublicBaseUrlUnset(
+  config: Pick<RuntimeConfig, "server">,
+  logger: ConfigWarningLogger,
+): void {
+  if (config.server.publicBaseUrl === undefined) {
+    logger.warn(PUBLIC_BASE_URL_UNSET_WARNING, { field: "server.publicBaseUrl" });
+  }
+}
+
+/**
+ * Load and validate configuration and secrets from YAML files resolved from
+ * the environment. Throws `ConfigError` with secret-free messages on any
+ * failure. Side-effect-free apart from reading files and the optional
+ * `publicBaseUrl` startup warning.
+ */
+export function loadRuntimeConfig(
+  env: Record<string, string | undefined> = process.env,
+  logger?: ConfigWarningLogger,
+): RuntimeConfig {
+  const configPath =
+    env.CONFIG_PATH && env.CONFIG_PATH.length > 0 ? env.CONFIG_PATH : "./config.yaml";
+  const secretsPath =
+    env.SECRETS_PATH && env.SECRETS_PATH.length > 0 ? env.SECRETS_PATH : "/secrets/secrets.yaml";
+
+  const configRaw = readYamlFile(configPath, "configuration");
+  const config = loadConfigDocument(configRaw);
+
+  const secretsRaw = readYamlFile(secretsPath, "secrets");
+  const secrets = loadSecretsDocument(secretsRaw);
+
+  const secretKeys = new Map<string, string>();
+  for (const entry of secrets.indexers) {
+    secretKeys.set(entry.name, entry.apiKey);
+  }
+
+  const indexers: ResolvedIndexer[] = config.indexers.map((configured) => {
+    const apiKey = secretKeys.get(configured.name) ?? "";
+    if (configured.enabled && apiKey.trim().length === 0) {
+      throw new ConfigError(`Enabled indexer "${configured.name}" is missing an API key`);
+    }
+    return resolveIndexer(configured, config.aggregator, apiKey);
+  });
+
+  let port = config.server.port;
+  if (env.PORT !== undefined) {
+    if (!/^[0-9]+$/u.test(env.PORT)) {
+      throw new ConfigError("PORT must be an integer between 1 and 65535");
+    }
+    const parsedPort = Number(env.PORT);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      throw new ConfigError("PORT must be an integer between 1 and 65535");
+    }
+    port = parsedPort;
+  }
+
+  let logLevel: LogLevel = "info";
+  if (env.LOG_LEVEL !== undefined) {
+    if (!isLogLevel(env.LOG_LEVEL)) {
+      throw new ConfigError("LOG_LEVEL must be one of debug, info, warn, error");
+    }
+    logLevel = env.LOG_LEVEL;
+  }
+
+  const publicBaseUrl =
+    config.server.publicBaseUrl === undefined
+      ? undefined
+      : normalizePublicBaseUrl(config.server.publicBaseUrl);
+
+  const runtimeConfig: RuntimeConfig = {
+    server: {
+      port,
+      ...(publicBaseUrl !== undefined ? { publicBaseUrl } : {}),
+      name: config.server.name,
+    },
+    aggregator: {
+      searchTimeoutMs: config.aggregator.searchTimeoutMs,
+      maxResults: config.aggregator.maxResults,
+      grabLinkTtlHours: config.aggregator.grabLinkTtlHours,
+      upstreamUserAgent: config.aggregator.upstreamUserAgent,
+      ...(config.aggregator.proxyUrl !== undefined && config.aggregator.proxyUrl !== ""
+        ? { proxyUrl: config.aggregator.proxyUrl }
+        : {}),
+      defaultCats: DEFAULT_CATS,
+    },
+    indexers,
+    auth: {
+      apiKeys: [...secrets.auth.apiKeys],
+    },
+    grabSecret: secrets.grabSecret,
+    logLevel,
+  };
+
+  if (logger) {
+    warnIfPublicBaseUrlUnset(runtimeConfig, logger);
+  }
+
+  return runtimeConfig;
+}
+
+/**
+ * Validate a `Host` header/fallback value against a strict `hostname[:port]`
+ * grammar. Returns the host unchanged when valid, otherwise `null`.
+ */
+export function validateHost(host: string | null | undefined): string | null {
+  if (typeof host !== "string" || host.length === 0 || host.length > 255) {
+    return null;
+  }
+  if (hasWhitespaceOrControl(host)) {
+    return null;
+  }
+
+  if (host.startsWith("[")) {
+    const match = /^\[([0-9A-Fa-f:.]+)\](?::([0-9]{1,5}))?$/u.exec(host);
+    if (!match) {
+      return null;
+    }
+    const address = match[1];
+    if (!address.includes(":")) {
+      return null;
+    }
+    try {
+      const parsed = new URL(`http://[${address}]`);
+      if (parsed.hostname === "") {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+    if (match[2] !== undefined) {
+      const port = Number(match[2]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return null;
+      }
+    }
+    return host;
+  }
+
+  const match = /^([^:]+)(?::([0-9]{1,5}))?$/u.exec(host);
+  if (!match) {
+    return null;
+  }
+  const hostname = match[1];
+  if (hostname.length > 253) {
+    return null;
+  }
+  const labels = hostname.split(".");
+  const labelPattern = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u;
+  if (!labels.every((label) => labelPattern.test(label))) {
+    return null;
+  }
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
+    }
+  }
+  return host;
+}

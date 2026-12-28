@@ -1,0 +1,443 @@
+import type { Authenticator } from "./auth";
+import { createAuthenticator, invalidCredentialsXml } from "./auth";
+import type { RuntimeConfig } from "./config";
+import { validateHost } from "./config";
+import { createGrabService, type GrabService } from "./grab";
+import type { Logger } from "./logger";
+import { logRequest } from "./logger";
+import {
+  type AggregatorMetrics,
+  createAggregatorMetrics,
+  createRegistry,
+  type MetricsRegistry,
+} from "./metrics";
+import { capsXml, errorXml, rssXml } from "./newznab";
+import {
+  createSearchService,
+  SearchParamError,
+  type SearchParams,
+  type SearchService,
+} from "./search";
+import { createUpstreamClient, type UpstreamClient } from "./upstream-client";
+
+const KNOWN_PATHS = new Set(["/api", "/metrics", "/healthz", "/readyz"]);
+const HEALTH_DEBUG_PATHS = new Set(["/healthz", "/readyz", "/metrics"]);
+const DEFAULT_DRAIN_TIMEOUT_MS = 10_000;
+const XML_CONTENT_TYPE = "application/xml; charset=utf-8";
+const TEXT_CONTENT_TYPE = "text/plain; charset=utf-8";
+const PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8";
+
+export interface AppDeps {
+  config: RuntimeConfig;
+  logger: Logger;
+  registry: MetricsRegistry;
+  metrics: AggregatorMetrics;
+  upstream: UpstreamClient;
+  search: SearchService;
+  grab: GrabService;
+  authenticator: Authenticator;
+  now?: () => number;
+  /** Initial readiness state; defaults to true. */
+  ready?: boolean;
+  drainTimeoutMs?: number;
+}
+
+export interface App {
+  fetch(request: Request): Promise<Response>;
+  request(path: string, init?: RequestInit): Promise<Response>;
+  stop(): Promise<void>;
+  markUnready(): void;
+  isReady(): boolean;
+}
+
+export interface RuntimeAppOptions {
+  now?: () => number;
+  ready?: boolean;
+  drainTimeoutMs?: number;
+}
+
+/**
+ * Construct the default production dependency graph for a loaded config.
+ * Tests may override individual services before passing deps to `createApp`.
+ */
+export function createRuntimeDeps(
+  config: RuntimeConfig,
+  logger: Logger,
+  options: RuntimeAppOptions = {},
+): AppDeps {
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry);
+  const upstream = createUpstreamClient({ metrics, logger });
+  const search = createSearchService({
+    config,
+    metrics,
+    logger,
+    upstream,
+    now: options.now,
+  });
+  const grab = createGrabService({
+    config,
+    metrics,
+    logger,
+    upstream,
+    now: options.now,
+  });
+  const authenticator = createAuthenticator(config.auth.apiKeys);
+  return {
+    config,
+    logger,
+    registry,
+    metrics,
+    upstream,
+    search,
+    grab,
+    authenticator,
+    now: options.now,
+    ready: options.ready,
+    drainTimeoutMs: options.drainTimeoutMs,
+  };
+}
+
+function textResponse(
+  status: number,
+  body: string,
+  headers: Record<string, string> = {},
+): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": TEXT_CONTENT_TYPE, ...headers },
+  });
+}
+
+function xmlResponse(status: number, body: string): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": XML_CONTENT_TYPE },
+  });
+}
+
+function normalizeBaseUrl(value: string): string {
+  return value.replace(/\/+$/u, "");
+}
+
+function extractSearchParams(url: URL): SearchParams {
+  const params: SearchParams = {};
+  for (const key of [
+    "q",
+    "imdbid",
+    "tmdbid",
+    "tvdbid",
+    "season",
+    "ep",
+    "year",
+    "cat",
+    "limit",
+    "offset",
+    "extended",
+  ] as const) {
+    if (url.searchParams.has(key)) {
+      const value = url.searchParams.get(key);
+      if (value !== null) {
+        params[key] = value;
+      }
+    }
+  }
+  return params;
+}
+
+export function createApp(deps: AppDeps): App {
+  const { config, logger, registry, search, grab, authenticator } = deps;
+  const nowMs = deps.now ?? Date.now;
+  const drainTimeoutMs = deps.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+  const configuredBaseUrl =
+    config.server.publicBaseUrl !== undefined
+      ? normalizeBaseUrl(config.server.publicBaseUrl)
+      : undefined;
+
+  let ready = deps.ready ?? true;
+  let draining = false;
+  let inFlight = 0;
+  let drainWaiters: Array<() => void> = [];
+
+  const resolvePublicOrigin = (request: Request): string | null => {
+    if (configuredBaseUrl !== undefined && configuredBaseUrl.length > 0) {
+      return configuredBaseUrl;
+    }
+    const host = validateHost(request.headers.get("host"));
+    if (host === null) {
+      return null;
+    }
+    let protocol: string;
+    try {
+      protocol = new URL(request.url).protocol;
+    } catch {
+      return null;
+    }
+    if (protocol !== "http:" && protocol !== "https:") {
+      return null;
+    }
+    return `${protocol}//${host}`;
+  };
+
+  const handleApi = async (request: Request, url: URL): Promise<Response> => {
+    if (!authenticator.authenticate(request)) {
+      return xmlResponse(401, invalidCredentialsXml());
+    }
+
+    const publicOrigin = resolvePublicOrigin(request);
+    if (publicOrigin === null) {
+      logger.warn("request rejected: invalid or missing Host header");
+      return xmlResponse(400, errorXml(200, "Invalid or missing Host header"));
+    }
+
+    const t = url.searchParams.get("t");
+    if (t === "caps") {
+      const body = capsXml({
+        name: config.server.name,
+        maxResults: config.aggregator.maxResults,
+        defaultLimit: 100,
+        defaultCats: config.aggregator.defaultCats,
+      });
+      return xmlResponse(200, body);
+    }
+
+    if (t === "movie" || t === "tvsearch" || t === "search") {
+      const callerKey = authenticator.extractKey(request) ?? "";
+      try {
+        const result = await search.search(extractSearchParams(url), {
+          publicOrigin,
+          callerKey,
+          signal: request.signal,
+        });
+        const body = rssXml({
+          title: config.server.name,
+          link: publicOrigin,
+          items: result.items,
+          offset: result.offset,
+          total: result.total,
+        });
+        return xmlResponse(200, body);
+      } catch (error) {
+        if (error instanceof SearchParamError) {
+          return xmlResponse(400, errorXml(200, error.message));
+        }
+        logger.error("search request failed", {
+          error: error instanceof Error ? error.name : "unknown",
+        });
+        return xmlResponse(500, errorXml(900, "Search failed"));
+      }
+    }
+
+    if (t === "get") {
+      const guid = url.searchParams.get("guid");
+      try {
+        const result = await grab.handleGrab(guid, { signal: request.signal });
+        if (!result.ok) {
+          return xmlResponse(result.status, result.errorXml);
+        }
+        return new Response(result.body, {
+          status: result.status,
+          headers: result.headers,
+        });
+      } catch (error) {
+        logger.error("grab request failed", {
+          error: error instanceof Error ? error.name : "unknown",
+        });
+        return xmlResponse(500, errorXml(900, "Upstream grab failed"));
+      }
+    }
+
+    if (t === null || t.trim().length === 0) {
+      return xmlResponse(400, errorXml(200, "Missing parameter: t"));
+    }
+    return xmlResponse(400, errorXml(200, "Unsupported function"));
+  };
+
+  const routeRequest = async (request: Request, url: URL): Promise<Response> => {
+    switch (url.pathname) {
+      case "/healthz":
+        return textResponse(200, "ok\n");
+      case "/readyz":
+        return ready ? textResponse(200, "ready\n") : textResponse(503, "not ready\n");
+      case "/metrics":
+        return new Response(registry.render(), {
+          status: 200,
+          headers: { "Content-Type": PROMETHEUS_CONTENT_TYPE },
+        });
+      case "/api":
+        return handleApi(request, url);
+      default:
+        return textResponse(404, "Not Found\n");
+    }
+  };
+
+  const acquireInFlight = (): (() => void) => {
+    inFlight += 1;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      inFlight -= 1;
+      if (inFlight === 0 && drainWaiters.length > 0) {
+        const waiters = drainWaiters;
+        drainWaiters = [];
+        for (const waiter of waiters) {
+          waiter();
+        }
+      }
+    };
+  };
+
+  const wrapTrackedBody = (response: Response, release: () => void): Response => {
+    const source = response.body;
+    if (source === null) {
+      release();
+      return response;
+    }
+    const reader = source.getReader();
+    const tracked = new ReadableStream<Uint8Array>({
+      async pull(controller): Promise<void> {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            release();
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (error) {
+          release();
+          controller.error(error);
+        }
+      },
+      async cancel(reason): Promise<void> {
+        try {
+          await reader.cancel(reason);
+        } catch {
+          // Ignore cancellation errors from the upstream stream.
+        } finally {
+          release();
+        }
+      },
+    });
+    return new Response(tracked, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  };
+
+  const isStreamedGrabResponse = (url: URL, response: Response): boolean =>
+    url.pathname === "/api" &&
+    url.searchParams.get("t") === "get" &&
+    response.status === 200 &&
+    response.body !== null;
+
+  const fetchHandler = async (request: Request): Promise<Response> => {
+    const startedAt = nowMs();
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      url = new URL("http://invalid.invalid/");
+    }
+    const pathWithQuery = `${url.pathname}${url.search}`;
+    const logLevel = HEALTH_DEBUG_PATHS.has(url.pathname) ? "debug" : "info";
+
+    let response: Response;
+    try {
+      if (draining) {
+        if (url.pathname === "/healthz" && request.method === "GET") {
+          response = textResponse(200, "ok\n");
+        } else {
+          response = textResponse(503, "Service Unavailable\n");
+        }
+      } else if (!KNOWN_PATHS.has(url.pathname)) {
+        response = textResponse(404, "Not Found\n");
+      } else if (request.method !== "GET") {
+        response = textResponse(405, "Method Not Allowed\n", { Allow: "GET" });
+      } else {
+        const release = acquireInFlight();
+        try {
+          response = await routeRequest(request, url);
+        } catch (error) {
+          release();
+          throw error;
+        }
+        if (isStreamedGrabResponse(url, response)) {
+          response = wrapTrackedBody(response, release);
+        } else {
+          release();
+        }
+      }
+    } catch (error) {
+      logger.error("request failed", {
+        error: error instanceof Error ? error.name : "unknown",
+      });
+      response = textResponse(500, "Internal Server Error\n");
+    }
+
+    logRequest(logger, {
+      method: request.method,
+      path: pathWithQuery,
+      status: response.status,
+      durationMs: Math.max(0, nowMs() - startedAt),
+      level: logLevel,
+    });
+    return response;
+  };
+
+  const stop = async (): Promise<void> => {
+    draining = true;
+    ready = false;
+    if (inFlight === 0) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+        const index = drainWaiters.indexOf(done);
+        if (index >= 0) {
+          drainWaiters.splice(index, 1);
+        }
+        resolve();
+      };
+      timer = setTimeout(done, drainTimeoutMs);
+      drainWaiters.push(done);
+    });
+  };
+
+  const request = (path: string, init?: RequestInit): Promise<Response> => {
+    let target: string;
+    if (/^https?:\/\//iu.test(path)) {
+      target = path;
+    } else if (path.startsWith("/")) {
+      target = `http://localhost${path}`;
+    } else {
+      target = `http://localhost/${path}`;
+    }
+    return fetchHandler(new Request(target, init));
+  };
+
+  return {
+    fetch: fetchHandler,
+    request,
+    stop,
+    markUnready() {
+      ready = false;
+    },
+    isReady() {
+      return ready && !draining;
+    },
+  };
+}

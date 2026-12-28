@@ -1,0 +1,639 @@
+import type { ResolvedIndexer, RuntimeConfig } from "./config";
+import { createGrabService } from "./grab";
+import type { Logger } from "./logger";
+import type { AggregatorMetrics } from "./metrics";
+import {
+  InvalidResponseError,
+  type MappedItem,
+  mapItem,
+  type ParsedItem,
+  parseUpstreamRss,
+} from "./newznab";
+import { RedirectError, type UpstreamClient, UpstreamError } from "./upstream-client";
+
+export const MAX_UPSTREAM_BODY_BYTES = 32 * 1024 * 1024;
+
+export interface SearchParams {
+  q?: string;
+  imdbid?: string;
+  tmdbid?: string;
+  tvdbid?: string;
+  season?: string;
+  ep?: string;
+  year?: string;
+  cat?: string;
+  limit?: string | number;
+  offset?: string | number;
+  extended?: string;
+}
+
+export interface SearchContext {
+  publicOrigin: string;
+  callerKey: string;
+  signal?: AbortSignal;
+}
+
+export interface SearchResult {
+  items: MappedItem[];
+  offset: number;
+  total: number;
+}
+
+export interface SearchServiceDeps {
+  config: RuntimeConfig;
+  metrics: AggregatorMetrics;
+  logger: Logger;
+  upstream: UpstreamClient;
+  /** Returns milliseconds since the Unix epoch. */
+  now?: () => number;
+}
+
+export interface SearchService {
+  search(params: SearchParams, ctx: SearchContext): Promise<SearchResult>;
+}
+
+export class SearchParamError extends Error {
+  readonly code = 200;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SearchParamError";
+  }
+}
+
+export interface NormalizedPagination {
+  offset: number;
+  limit: number;
+  upstreamLimit: number;
+  skipUpstream: boolean;
+}
+
+export interface BuildUpstreamQueryOptions {
+  maxResults: number;
+  defaultCats: string;
+  upstreamLimit?: number;
+}
+
+const FORWARDED_PARAMETERS = ["q", "imdbid", "tmdbid", "tvdbid", "season", "ep", "year"] as const;
+
+function parseNonNegativeInteger(
+  name: "limit" | "offset",
+  raw: string | number | undefined,
+  fallback: number,
+): number {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isInteger(raw) || raw < 0) {
+      throw new SearchParamError(`Invalid ${name} parameter`);
+    }
+    return raw;
+  }
+  if (!/^\d+$/u.test(raw)) {
+    throw new SearchParamError(`Invalid ${name} parameter`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new SearchParamError(`Invalid ${name} parameter`);
+  }
+  return value;
+}
+
+export function normalizePagination(
+  params: Pick<SearchParams, "limit" | "offset">,
+  maxResults: number,
+): NormalizedPagination {
+  const offset = parseNonNegativeInteger("offset", params.offset, 0);
+  const requestedLimit = parseNonNegativeInteger("limit", params.limit, 100);
+
+  if (offset >= maxResults) {
+    return { offset, limit: 0, upstreamLimit: 0, skipUpstream: true };
+  }
+
+  const limit = Math.min(requestedLimit, maxResults - offset);
+  const upstreamLimit = Math.min(offset + limit, maxResults);
+  return { offset, limit, upstreamLimit, skipUpstream: false };
+}
+
+function resolveEffectiveCat(
+  params: SearchParams,
+  indexer: Pick<ResolvedIndexer, "catMode" | "catMap">,
+  defaultCats: string,
+): string | undefined {
+  if (indexer.catMode === "strip") {
+    return undefined;
+  }
+  const rawCat = params.cat;
+  const effective = rawCat !== undefined && rawCat.trim().length > 0 ? rawCat : defaultCats;
+  if (!indexer.catMap) {
+    return effective;
+  }
+  return effective
+    .split(",")
+    .map((code) => code.trim())
+    .filter((code) => code.length > 0)
+    .map((code) => indexer.catMap?.[code] ?? code)
+    .join(",");
+}
+
+export function buildUpstreamQuery(
+  params: SearchParams,
+  indexer: Pick<ResolvedIndexer, "catMode" | "catMap">,
+  options: BuildUpstreamQueryOptions,
+): URLSearchParams {
+  const upstreamLimit =
+    options.upstreamLimit ?? normalizePagination(params, options.maxResults).upstreamLimit;
+  const query = new URLSearchParams();
+
+  for (const key of FORWARDED_PARAMETERS) {
+    const value = params[key];
+    if (value !== undefined) {
+      query.set(key, String(value));
+    }
+  }
+
+  const cat = resolveEffectiveCat(params, indexer, options.defaultCats);
+  if (cat !== undefined && cat.length > 0) {
+    query.set("cat", cat);
+  }
+
+  query.set("extended", "1");
+  query.set("limit", String(upstreamLimit));
+  query.set("offset", "0");
+  return query;
+}
+
+export function buildUpstreamUrl(
+  params: SearchParams,
+  indexer: ResolvedIndexer,
+  options: BuildUpstreamQueryOptions,
+): URL {
+  const url = new URL(`${indexer.url}${indexer.apiPath}`);
+  url.search = buildUpstreamQuery(params, indexer, options).toString();
+  return url;
+}
+
+export function normalizeTitle(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+export function normalizeUpstreamUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.hash = "";
+    parsed.searchParams.delete("apikey");
+    const entries = Array.from(parsed.searchParams.entries()).sort(
+      ([aKey, aValue], [bKey, bValue]) => {
+        if (aKey !== bKey) {
+          return aKey < bKey ? -1 : 1;
+        }
+        if (aValue !== bValue) {
+          return aValue < bValue ? -1 : 1;
+        }
+        return 0;
+      },
+    );
+    const sorted = new URLSearchParams();
+    for (const [key, value] of entries) {
+      sorted.append(key, value);
+    }
+    parsed.search = sorted.toString();
+    return parsed.href;
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+function sizesWithinOnePercent(a: number | undefined, b: number | undefined): boolean {
+  if (a === undefined || b === undefined) {
+    return true;
+  }
+  const max = Math.max(a, b);
+  if (max <= 0) {
+    return a === b;
+  }
+  return Math.abs(a - b) <= 0.01 * max;
+}
+
+interface DecoratedItem {
+  item: MappedItem;
+  inputOrder: number;
+  normalizedTitle: string;
+  normalizedUpstreamUrl: string;
+}
+
+function decorate(item: MappedItem, inputOrder: number): DecoratedItem {
+  return {
+    item,
+    inputOrder,
+    normalizedTitle: normalizeTitle(item.title),
+    normalizedUpstreamUrl: normalizeUpstreamUrl(item.upstreamUrl),
+  };
+}
+
+function compareStrings(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  return a < b ? -1 : 1;
+}
+
+function compareWinner(a: DecoratedItem, b: DecoratedItem): number {
+  if (a.item.indexerPriority !== b.item.indexerPriority) {
+    return a.item.indexerPriority - b.item.indexerPriority;
+  }
+  const nameComparison = compareStrings(a.item.sourceIndexerName, b.item.sourceIndexerName);
+  if (nameComparison !== 0) {
+    return nameComparison;
+  }
+  return a.inputOrder - b.inputOrder;
+}
+
+class UnionFind {
+  private readonly parent: number[];
+
+  constructor(size: number) {
+    this.parent = Array.from({ length: size }, (_, index) => index);
+  }
+
+  find(index: number): number {
+    let current = index;
+    while (this.parent[current] !== current) {
+      this.parent[current] = this.parent[this.parent[current]];
+      current = this.parent[current];
+    }
+    return current;
+  }
+
+  union(a: number, b: number): void {
+    const rootA = this.find(a);
+    const rootB = this.find(b);
+    if (rootA !== rootB) {
+      const [low, high] = rootA < rootB ? [rootA, rootB] : [rootB, rootA];
+      this.parent[high] = low;
+    }
+  }
+}
+
+function isDuplicatePair(a: DecoratedItem, b: DecoratedItem): boolean {
+  if (
+    a.normalizedTitle.length > 0 &&
+    a.normalizedTitle === b.normalizedTitle &&
+    sizesWithinOnePercent(a.item.sizeBytes, b.item.sizeBytes)
+  ) {
+    return true;
+  }
+  if (a.item.upstreamGuid.length > 0 && a.item.upstreamGuid === b.item.upstreamGuid) {
+    return true;
+  }
+  if (a.normalizedUpstreamUrl.length > 0 && a.normalizedUpstreamUrl === b.normalizedUpstreamUrl) {
+    return true;
+  }
+  return false;
+}
+
+function deduplicateDecorated(items: DecoratedItem[]): DecoratedItem[] {
+  if (items.length === 0) {
+    return [];
+  }
+  const unionFind = new UnionFind(items.length);
+
+  const titleGroups = new Map<string, number[]>();
+  const guidGroups = new Map<string, number>();
+  const urlGroups = new Map<string, number>();
+
+  for (let index = 0; index < items.length; index += 1) {
+    const entry = items[index];
+    if (entry.normalizedTitle.length > 0) {
+      const group = titleGroups.get(entry.normalizedTitle);
+      if (group) {
+        group.push(index);
+      } else {
+        titleGroups.set(entry.normalizedTitle, [index]);
+      }
+    }
+    if (entry.item.upstreamGuid.length > 0) {
+      const existing = guidGroups.get(entry.item.upstreamGuid);
+      if (existing !== undefined) {
+        unionFind.union(existing, index);
+      } else {
+        guidGroups.set(entry.item.upstreamGuid, index);
+      }
+    }
+    if (entry.normalizedUpstreamUrl.length > 0) {
+      const existing = urlGroups.get(entry.normalizedUpstreamUrl);
+      if (existing !== undefined) {
+        unionFind.union(existing, index);
+      } else {
+        urlGroups.set(entry.normalizedUpstreamUrl, index);
+      }
+    }
+  }
+
+  for (const group of titleGroups.values()) {
+    for (let i = 0; i < group.length; i += 1) {
+      for (let j = i + 1; j < group.length; j += 1) {
+        if (isDuplicatePair(items[group[i]], items[group[j]])) {
+          unionFind.union(group[i], group[j]);
+        }
+      }
+    }
+  }
+
+  const componentWinners = new Map<number, DecoratedItem>();
+  for (let index = 0; index < items.length; index += 1) {
+    const root = unionFind.find(index);
+    const current = componentWinners.get(root);
+    if (!current || compareWinner(items[index], current) < 0) {
+      componentWinners.set(root, items[index]);
+    }
+  }
+
+  return Array.from(componentWinners.values()).sort((a, b) => a.inputOrder - b.inputOrder);
+}
+
+function parsePubDateMs(value: string | undefined): number | undefined {
+  if (value === undefined || value.trim().length === 0) {
+    return undefined;
+  }
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+function compareDecoratedForOrder(a: DecoratedItem, b: DecoratedItem): number {
+  const aDate = parsePubDateMs(a.item.pubDate);
+  const bDate = parsePubDateMs(b.item.pubDate);
+  if (aDate !== undefined && bDate !== undefined) {
+    if (aDate !== bDate) {
+      return bDate - aDate;
+    }
+  } else if (aDate !== undefined) {
+    return -1;
+  } else if (bDate !== undefined) {
+    return 1;
+  }
+
+  if (a.item.indexerPriority !== b.item.indexerPriority) {
+    return a.item.indexerPriority - b.item.indexerPriority;
+  }
+  const nameComparison = compareStrings(a.item.sourceIndexerName, b.item.sourceIndexerName);
+  if (nameComparison !== 0) {
+    return nameComparison;
+  }
+  const guidComparison = compareStrings(a.item.guid, b.item.guid);
+  if (guidComparison !== 0) {
+    return guidComparison;
+  }
+  return a.inputOrder - b.inputOrder;
+}
+
+export function deduplicateItems(items: MappedItem[]): MappedItem[] {
+  const decorated = items.map((item, index) => decorate(item, index));
+  return deduplicateDecorated(decorated).map((entry) => entry.item);
+}
+
+export function sortItems(items: MappedItem[]): MappedItem[] {
+  const decorated = items.map((item, index) => decorate(item, index));
+  return [...decorated].sort(compareDecoratedForOrder).map((entry) => entry.item);
+}
+
+function buildEnclosureUrl(publicOrigin: string, callerKey: string, token: string): string {
+  const base = publicOrigin.replace(/\/+$/u, "");
+  return `${base}/api?t=get&guid=${encodeURIComponent(token)}&apikey=${encodeURIComponent(callerKey)}`;
+}
+
+async function readBodyText(body: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const chunks: string[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_UPSTREAM_BODY_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors on an already errored stream.
+        }
+        throw new InvalidResponseError("Upstream response body exceeds size limit");
+      }
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    return chunks.join("");
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore release errors on an already errored stream.
+    }
+  }
+}
+
+function declaredContentLengthTooLarge(headers: Headers): boolean {
+  const raw = headers.get("content-length");
+  if (raw === null) {
+    return false;
+  }
+  const declared = Number(raw);
+  return Number.isFinite(declared) && declared > MAX_UPSTREAM_BODY_BYTES;
+}
+
+export function createSearchService(deps: SearchServiceDeps): SearchService {
+  const { config, metrics, logger, upstream } = deps;
+  const nowMs = (): number => (deps.now ? deps.now() : Date.now());
+  const grabService = createGrabService({
+    config,
+    metrics,
+    logger,
+    upstream,
+    now: deps.now,
+  });
+
+  const search = async (params: SearchParams, ctx: SearchContext): Promise<SearchResult> => {
+    const pagination = normalizePagination(params, config.aggregator.maxResults);
+    metrics.searchesTotal.inc();
+    const startedAt = nowMs();
+
+    try {
+      if (pagination.skipUpstream) {
+        return { items: [], offset: pagination.offset, total: 0 };
+      }
+
+      const enabledIndexers = config.indexers.filter((indexer) => indexer.enabled);
+
+      const queryIndexer = async (indexer: ResolvedIndexer): Promise<MappedItem[]> => {
+        let url: URL;
+        try {
+          url = buildUpstreamUrl(params, indexer, {
+            maxResults: config.aggregator.maxResults,
+            defaultCats: config.aggregator.defaultCats,
+            upstreamLimit: pagination.upstreamLimit,
+          });
+        } catch {
+          logger.warn("upstream query build failed", {
+            indexer: indexer.name,
+            reason: "invalid_response",
+          });
+          return [];
+        }
+
+        try {
+          const { response } = await upstream.followRedirectsSafe(url, indexer, {
+            max: 3,
+            timeoutMs: indexer.timeoutMs,
+            signal: ctx.signal,
+          });
+          if (response.body === null) {
+            metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+            logger.warn("upstream search failed", {
+              indexer: indexer.name,
+              reason: "invalid_response",
+            });
+            return [];
+          }
+          if (declaredContentLengthTooLarge(response.headers)) {
+            await response.body.cancel().catch(() => {});
+            metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+            logger.warn("upstream search response too large", {
+              indexer: indexer.name,
+              reason: "invalid_response",
+            });
+            return [];
+          }
+
+          let xmlText: string;
+          try {
+            xmlText = await readBodyText(response.body);
+          } catch (error) {
+            if (error instanceof InvalidResponseError) {
+              metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+              logger.warn("upstream search response invalid", {
+                indexer: indexer.name,
+                reason: "invalid_response",
+              });
+              return [];
+            }
+            throw error;
+          }
+          let parsed: ParsedItem[];
+          try {
+            parsed = parseUpstreamRss(xmlText);
+          } catch (error) {
+            if (error instanceof InvalidResponseError) {
+              metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+              logger.warn("upstream search response invalid", {
+                indexer: indexer.name,
+                reason: "invalid_response",
+              });
+              return [];
+            }
+            metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+            logger.warn("upstream search response invalid", {
+              indexer: indexer.name,
+              reason: "invalid_response",
+            });
+            return [];
+          }
+
+          metrics.searchResultsTotal.inc(indexer.name, parsed.length);
+
+          const mapped: MappedItem[] = [];
+          let dropped = 0;
+          for (const parsedItem of parsed) {
+            const mappedItem = mapItem(parsedItem, {
+              indexer,
+              grabUrlBuilder: ({ indexer: targetIndexer, url: targetUrl }) => {
+                const token = grabService.signTarget({
+                  indexer: targetIndexer,
+                  url: targetUrl,
+                });
+                return buildEnclosureUrl(ctx.publicOrigin, ctx.callerKey, token);
+              },
+            });
+            if (mappedItem === null) {
+              dropped += 1;
+            } else {
+              mapped.push(mappedItem);
+            }
+          }
+          if (dropped > 0) {
+            for (let count = 0; count < dropped; count += 1) {
+              metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+            }
+            logger.warn("upstream search items dropped", {
+              indexer: indexer.name,
+              reason: "invalid_response",
+              dropped,
+            });
+          }
+          return mapped;
+        } catch (error) {
+          if (error instanceof RedirectError) {
+            metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+            logger.warn("upstream search failed", {
+              indexer: indexer.name,
+              reason: "invalid_response",
+            });
+          } else if (error instanceof InvalidResponseError) {
+            metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+            logger.warn("upstream search response invalid", {
+              indexer: indexer.name,
+              reason: "invalid_response",
+            });
+          } else if (error instanceof UpstreamError) {
+            logger.warn("upstream search failed", {
+              indexer: indexer.name,
+              reason: error.reason,
+            });
+          } else {
+            metrics.indexerErrorsTotal.inc(indexer.name, "network");
+            logger.warn("upstream search failed", {
+              indexer: indexer.name,
+              reason: "network",
+            });
+          }
+          return [];
+        }
+      };
+
+      const indexerResults = await Promise.all(
+        enabledIndexers.map((indexer) => queryIndexer(indexer)),
+      );
+      const merged: DecoratedItem[] = [];
+      let inputOrder = 0;
+      for (const result of indexerResults) {
+        for (const item of result) {
+          merged.push(decorate(item, inputOrder));
+          inputOrder += 1;
+        }
+      }
+
+      const deduplicated = deduplicateDecorated(merged);
+      const ordered = [...deduplicated].sort(compareDecoratedForOrder);
+      const total = ordered.length;
+      const page = ordered.slice(pagination.offset, pagination.offset + pagination.limit);
+
+      return {
+        items: page.map((entry) => entry.item),
+        offset: pagination.offset,
+        total,
+      };
+    } finally {
+      metrics.searchDurationSeconds.observe(Math.max(0, (nowMs() - startedAt) / 1000));
+    }
+  };
+
+  return { search };
+}

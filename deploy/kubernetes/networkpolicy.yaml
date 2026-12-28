@@ -1,0 +1,35 @@
+# Optional NetworkPolicy restricting ingress to the aggregator pod.
+#
+# IMPORTANT: /metrics shares TCP port 8080 with the Newznab API. Kubernetes
+# NetworkPolicies are L3/L4 and cannot match URL paths, so this policy cannot
+# allow /metrics while denying /api (or vice versa). Instead it restricts
+# access to port 8080 to the ingress controller and monitoring namespaces;
+# every other pod is denied. A path-level restriction on /metrics requires a
+# reverse proxy or a separate metrics endpoint.
+#
+# Adjust the namespace labels below to match your cluster. The ingress and
+# monitoring namespaces must carry the standard
+# `kubernetes.io/metadata.name` label (added automatically by Kubernetes).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aiostreams-nzb-aggregator
+  labels:
+    app.kubernetes.io/name: aiostreams-nzb-aggregator
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aiostreams-nzb-aggregator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080

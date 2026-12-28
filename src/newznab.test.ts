@@ -1,0 +1,482 @@
+import { expect, test } from "bun:test";
+import { XMLParser } from "fast-xml-parser";
+import { DEFAULT_CATS, type ResolvedIndexer } from "./config";
+import {
+  capsXml,
+  errorXml,
+  InvalidResponseError,
+  type MappedItem,
+  mapItem,
+  type ParsedItem,
+  parseUpstreamRss,
+  rssXml,
+  stripIllegalXmlChars,
+  xmlEscape,
+} from "./newznab";
+
+function indexer(overrides: Partial<ResolvedIndexer> = {}): ResolvedIndexer {
+  return {
+    name: "alpha",
+    url: "https://alpha.example",
+    apiPath: "/api",
+    enabled: true,
+    timeoutMs: 10000,
+    userAgent: "TestAgent/1.0",
+    proxyUrl: undefined,
+    priority: 100,
+    catMode: "passthrough",
+    catMap: undefined,
+    apiKey: "upstream-secret-key",
+    ...overrides,
+  };
+}
+
+function signingBuilder(prefix = "https://nzb.example.com/api?t=get&guid=") {
+  const calls: Array<{ indexer: ResolvedIndexer; url: string }> = [];
+  return {
+    calls,
+    grabUrlBuilder: ({ indexer: idx, url }: { indexer: ResolvedIndexer; url: string }) => {
+      calls.push({ indexer: idx, url });
+      return `${prefix}${encodeURIComponent(url)}`;
+    },
+  };
+}
+
+function parsedItem(overrides: Partial<ParsedItem> = {}): ParsedItem {
+  return {
+    title: "Test.Release.2024.1080p",
+    guid: "https://alpha.example/details/1",
+    comments: "https://alpha.example/comments/1",
+    pubDate: "Mon, 01 Jan 2024 00:00:00 +0000",
+    size: "1073741824",
+    enclosure: {
+      url: "https://alpha.example/nzb/1?i=1&r=2",
+      type: "application/x-nzb",
+      length: "1073741824",
+    },
+    attrs: [
+      { name: "usenetdate", value: "2024-01-01" },
+      { name: "language", value: "en" },
+      { name: "subs", value: "en" },
+      { name: "poster", value: "poster" },
+    ],
+    ...overrides,
+  };
+}
+
+const parser = new XMLParser({
+  ignoreAttributes: false,
+  isArray: (tagName: string) =>
+    tagName === "item" || tagName === "subcat" || tagName === "category",
+});
+
+test("errorXml builds Newznab error documents with XML declaration", () => {
+  for (const code of [100, 200, 900]) {
+    const xml = errorXml(code, "Something happened");
+    expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+    expect(xml).toContain(`<error code="${code}" description="Something happened"/>`);
+  }
+  const escaped = errorXml(200, 'Missing "guid" & <stuff>');
+  expect(escaped).toContain(
+    '<error code="200" description="Missing &quot;guid&quot; &amp; &lt;stuff&gt;"/>',
+  );
+  expect(errorXml(900, "line\u0000break")).not.toContain("\u0000");
+});
+
+test("xmlEscape escapes XML text and strips illegal control characters", () => {
+  expect(xmlEscape("A & B < C > D \" E ' F")).toBe("A &amp; B &lt; C &gt; D &quot; E &apos; F");
+  expect(xmlEscape("keep\ttab\nlf\rcr")).toBe("keep\ttab\nlf\rcr");
+  expect(xmlEscape("strip\u0000null\u0007bell\u000b\u000c\u001f")).toBe("stripnullbell");
+  expect(stripIllegalXmlChars("ok\u0000\u0007\u000b\u000c\u001f\ttab\nlf\rcr")).toBe(
+    "ok\ttab\nlf\rcr",
+  );
+  expect(stripIllegalXmlChars("emoji 😀")).toBe("emoji 😀");
+});
+
+test("capsXml advertises server name, limits, search modes, and default categories", () => {
+  const xml = capsXml({
+    name: "My Aggregator",
+    maxResults: 500,
+    defaultLimit: 100,
+    defaultCats: DEFAULT_CATS,
+  });
+  expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+  expect(xml).toContain('title="My Aggregator"');
+  expect(xml).toContain('<limits max="500" default="100"/>');
+  expect(xml).toContain('<search available="yes" supportedParams="q,year,cat"/>');
+  expect(xml).toContain('<movie-search available="yes"');
+  expect(xml).toContain('<tv-search available="yes"');
+  expect(xml).toContain('<category id="2000" name="Movies">');
+  expect(xml).toContain('<category id="5000" name="TV">');
+  for (const code of DEFAULT_CATS.split(",")) {
+    expect(xml).toContain(`id="${code}"`);
+  }
+  expect(xml).toContain('supportedParams="q,imdbid,tmdbid,year,cat"');
+  expect(xml).toContain('supportedParams="q,imdbid,tvdbid,tmdbid,season,ep,year,cat"');
+});
+
+test("rssXml emits Newznab RSS envelope with response after items and guid flags", () => {
+  const { grabUrlBuilder } = signingBuilder();
+  const itemA = mapItem(parsedItem(), { indexer: indexer(), grabUrlBuilder });
+  expect(itemA).not.toBeNull();
+  const itemB = mapItem(
+    parsedItem({
+      title: "Non URL Guid",
+      guid: "abc-123",
+      enclosure: { url: "https://alpha.example/nzb/2" },
+    }),
+    { indexer: indexer(), grabUrlBuilder },
+  );
+  expect(itemB).not.toBeNull();
+
+  const xml = rssXml({
+    title: "My Aggregator",
+    link: "https://nzb.example.com",
+    items: [itemA as MappedItem, itemB as MappedItem],
+    offset: 2,
+    total: 3,
+  });
+
+  expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+  expect(xml).toContain('version="2.0"');
+  expect(xml).toContain('xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"');
+  expect(xml).toContain('<guid isPermaLink="true">https://alpha.example/details/1</guid>');
+  expect(xml).toContain('<guid isPermaLink="false">abc-123</guid>');
+  expect(xml).toContain('<newznab:response offset="2" total="3"/>');
+  const responseIndex = xml.indexOf("<newznab:response");
+  const lastItemClose = xml.lastIndexOf("</item>");
+  const channelClose = xml.indexOf("</channel>");
+  expect(responseIndex).toBeGreaterThan(lastItemClose);
+  expect(responseIndex).toBeLessThan(channelClose);
+
+  const parsed = parser.parse(xml);
+  const channel = parsed.rss.channel;
+  expect(channel.item).toHaveLength(2);
+  expect(channel.item[0].title).toBe("Test.Release.2024.1080p");
+  expect(channel.item[0].comments).toBe("https://alpha.example/comments/1");
+  expect(channel.item[0].pubDate).toBe("Mon, 01 Jan 2024 00:00:00 +0000");
+  expect(String(channel.item[0].size)).toBe("1073741824");
+  expect(channel.item[0].enclosure["@_length"]).toBe("1073741824");
+  expect(channel.item[0].enclosure["@_type"]).toBe("application/x-nzb");
+  expect(channel["newznab:response"]["@_offset"]).toBe("2");
+  expect(channel["newznab:response"]["@_total"]).toBe("3");
+  const attrs = channel.item[0]["newznab:attr"] as Array<Record<string, string>>;
+  expect(
+    attrs.some((attr) => attr["@_name"] === "sourceIndexerName" && attr["@_value"] === "alpha"),
+  ).toBe(true);
+});
+
+test("rssXml handles empty results and zero total", () => {
+  const xml = rssXml({
+    title: "My Aggregator",
+    link: "https://nzb.example.com",
+    items: [],
+    offset: 0,
+    total: 0,
+  });
+  expect(xml).not.toContain("<item>");
+  expect(xml).toContain('<newznab:response offset="0" total="0"/>');
+  const parsed = parser.parse(xml);
+  expect(parsed.rss.channel.item).toBeUndefined();
+});
+
+test("rssXml strips illegal XML characters from text and attribute values", () => {
+  const item: MappedItem = {
+    title: "Bad\u0000\u0007\ttab\nlf\rcr",
+    guid: "https://alpha.example/details/\u0000x",
+    comments: "comments\u001f",
+    pubDate: "Mon, 01 Jan 2024 00:00:00 +0000",
+    size: "100",
+    enclosureUrl: "https://nzb.example.com/api?t=get&guid=abc\u0007",
+    enclosureType: "application/octet-stream",
+    enclosureLength: "100",
+    attrs: [{ name: "prowlarrindexer", value: "up\u0000stream" }],
+    sourceIndexerName: "alpha",
+    indexerPriority: 100,
+    upstreamGuid: "https://alpha.example/details/x",
+    upstreamUrl: "https://alpha.example/nzb/1",
+  };
+  const xml = rssXml({ title: "T\u0000", link: "L\u0007", items: [item], offset: 0, total: 1 });
+  expect(xml).not.toContain("\u0000");
+  expect(xml).not.toContain("\u0007");
+  expect(xml).not.toContain("\u001f");
+  expect(xml).toContain("Bad\ttab\nlf\rcr");
+  expect(xml).toContain('<enclosure url="https://nzb.example.com/api?t=get&amp;guid=abc"');
+  expect(xml).toContain('type="application/x-nzb"');
+  expect(xml).toContain('<newznab:attr name="prowlarrindexer" value="upstream"/>');
+});
+
+test("parseUpstreamRss parses fields, attributes, entities, CDATA, and single-item feeds", () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <title>Alpha</title>
+    <item>
+      <title>A &amp; B &lt; C &#38; &#x26; <![CDATA[D & E < F]]></title>
+      <guid isPermaLink="true">https://alpha.example/details/1</guid>
+      <link>https://alpha.example/details/1</link>
+      <comments>https://alpha.example/comments/1</comments>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <size>1073741824</size>
+      <enclosure url="https://alpha.example/nzb/1?i=1&amp;r=2" length="1073741824" type="application/x-nzb"/>
+      <newznab:attr name="usenetdate" value="2024-01-01"/>
+      <newznab:attr name="hydraIndexerName" value="hydra-alpha"/>
+      <newznab:attr name="prowlarrindexer" value="upstream-name"/>
+    </item>
+  </channel>
+</rss>`;
+  const items = parseUpstreamRss(xml);
+  expect(items).toHaveLength(1);
+  const item = items[0];
+  expect(item.title).toContain("A & B < C & &");
+  expect(item.title).toContain("D & E < F");
+  expect(item.guid).toBe("https://alpha.example/details/1");
+  expect(item.link).toBe("https://alpha.example/details/1");
+  expect(item.comments).toBe("https://alpha.example/comments/1");
+  expect(item.pubDate).toBe("Mon, 01 Jan 2024 00:00:00 +0000");
+  expect(item.size).toBe("1073741824");
+  expect(item.enclosure).toEqual({
+    url: "https://alpha.example/nzb/1?i=1&r=2",
+    length: "1073741824",
+    type: "application/x-nzb",
+  });
+  expect(item.attrs).toEqual([
+    { name: "usenetdate", value: "2024-01-01" },
+    { name: "hydraIndexerName", value: "hydra-alpha" },
+    { name: "prowlarrindexer", value: "upstream-name" },
+  ]);
+});
+
+test("entity and CDATA round-trip without double escaping", () => {
+  const xml = `<?xml version="1.0"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>One &amp; Two &lt;Three&#38;Four</title>
+    <guid>guid-1</guid>
+    <enclosure url="https://alpha.example/nzb/1" type="application/x-nzb"/>
+  </item>
+  <item>
+    <title><![CDATA[Cdata & <Title>]]></title>
+    <guid>guid-2</guid>
+    <enclosure url="https://alpha.example/nzb/2" type="application/x-nzb"/>
+  </item>
+  <item>
+    <title>Numeric &#38; and hex &#x26; entity</title>
+    <guid>guid-3</guid>
+    <enclosure url="https://alpha.example/nzb/3" type="application/x-nzb"/>
+  </item>
+</channel></rss>`;
+  const parsed = parseUpstreamRss(xml);
+  expect(parsed).toHaveLength(3);
+  const { grabUrlBuilder } = signingBuilder();
+  const mapped = parsed.map((item) => mapItem(item, { indexer: indexer(), grabUrlBuilder }));
+  const output = rssXml({
+    title: "Test",
+    link: "https://nzb.example.com",
+    items: mapped.filter((item): item is MappedItem => item !== null),
+    offset: 0,
+    total: 3,
+  });
+  expect(output).toContain("<title>One &amp; Two &lt;Three&amp;Four</title>");
+  expect(output).toContain("<title>Cdata &amp; &lt;Title&gt;</title>");
+  expect(output).toContain("<title>Numeric &amp; and hex &amp; entity</title>");
+  expect(output).not.toContain("&amp;amp;");
+  expect(output).not.toContain("&amp;lt;");
+});
+
+test("single-item feed yields one parsed item", () => {
+  const xml = `<rss version="2.0"><channel><item><title>Only</title><guid>g1</guid><enclosure url="https://alpha.example/nzb/1"/></item></channel></rss>`;
+  const items = parseUpstreamRss(xml);
+  expect(Array.isArray(items)).toBe(true);
+  expect(items).toHaveLength(1);
+  expect(items[0].title).toBe("Only");
+});
+
+test("empty feed yields zero items", () => {
+  expect(parseUpstreamRss("<rss><channel></channel></rss>")).toEqual([]);
+  expect(parseUpstreamRss("<rss><channel><title>T</title></channel></rss>")).toEqual([]);
+});
+
+test("malformed or non-RSS XML throws InvalidResponseError", () => {
+  const badInputs = [
+    "",
+    "   ",
+    "not xml at all",
+    "<rss><channel><item></rss>",
+    '<error code="100" description="Incorrect user credentials"/>',
+    "<rss></rss>",
+    "<rss><channel><item>plain text</item></channel></rss>",
+  ];
+  for (const input of badInputs) {
+    expect(() => parseUpstreamRss(input)).toThrow(InvalidResponseError);
+  }
+});
+
+test("mapItem preserves fields, adds attribution, and preserves upstream attributes", () => {
+  const { grabUrlBuilder, calls } = signingBuilder();
+  const parsed = parsedItem({
+    attrs: [
+      { name: "usenetdate", value: "2024-01-01" },
+      { name: "language", value: "en" },
+      { name: "subs", value: "en" },
+      { name: "poster", value: "poster" },
+      { name: "hydraIndexerName", value: "hydra-alpha" },
+      { name: "prowlarrindexer", value: "upstream-name" },
+      { name: "sourceIndexerName", value: "wrong-upstream-name" },
+    ],
+  });
+  const mapped = mapItem(parsed, {
+    indexer: indexer({ name: "nzbgeek", priority: 25 }),
+    grabUrlBuilder,
+  });
+  expect(mapped).not.toBeNull();
+  const item = mapped as MappedItem;
+  expect(item.title).toBe("Test.Release.2024.1080p");
+  expect(item.guid).toBe("https://alpha.example/details/1");
+  expect(item.comments).toBe("https://alpha.example/comments/1");
+  expect(item.pubDate).toBe("Mon, 01 Jan 2024 00:00:00 +0000");
+  expect(item.size).toBe("1073741824");
+  expect(item.enclosureLength).toBe("1073741824");
+  expect(item.enclosureType).toBe("application/x-nzb");
+  expect(item.sourceIndexerName).toBe("nzbgeek");
+  expect(item.indexerPriority).toBe(25);
+  expect(item.upstreamGuid).toBe("https://alpha.example/details/1");
+  expect(item.sizeBytes).toBe(1073741824);
+  expect(item.enclosureUrl.startsWith("https://nzb.example.com/api?t=get&guid=")).toBe(true);
+
+  const byName = new Map(item.attrs.map((attr) => [attr.name, attr.value]));
+  expect(byName.get("usenetdate")).toBe("2024-01-01");
+  expect(byName.get("language")).toBe("en");
+  expect(byName.get("subs")).toBe("en");
+  expect(byName.get("poster")).toBe("poster");
+  expect(byName.get("hydraIndexerName")).toBe("hydra-alpha");
+  expect(byName.get("prowlarrindexer")).toBe("upstream-name");
+  expect(item.attrs.filter((attr) => attr.name === "sourceIndexerName")).toEqual([
+    { name: "sourceIndexerName", value: "nzbgeek" },
+  ]);
+  expect(calls).toHaveLength(1);
+});
+
+test("mapItem supports missing optional fields and normalizes enclosure type and length", () => {
+  const { grabUrlBuilder } = signingBuilder();
+  const parsed: ParsedItem = {
+    title: "Minimal",
+    guid: "minimal-guid",
+    enclosure: { url: "https://alpha.example/nzb/1", type: "application/octet-stream" },
+    attrs: [],
+  };
+  const item = mapItem(parsed, { indexer: indexer(), grabUrlBuilder }) as MappedItem;
+  expect(item).not.toBeNull();
+  expect(item.comments).toBeUndefined();
+  expect(item.pubDate).toBeUndefined();
+  expect(item.size).toBeUndefined();
+  expect(item.enclosureLength).toBeUndefined();
+  expect(item.enclosureType).toBe("application/x-nzb");
+  expect(item.enclosureType).toContain("nzb");
+  expect(item.attrs).toEqual([{ name: "sourceIndexerName", value: "alpha" }]);
+});
+
+test("mapItem keeps enclosure type containing nzb and falls back length to size", () => {
+  const { grabUrlBuilder } = signingBuilder();
+  const item = mapItem(
+    parsedItem({
+      size: "5000",
+      enclosure: {
+        url: "https://alpha.example/nzb/1",
+        type: "application/x-nzb; charset=utf-8",
+      },
+    }),
+    { indexer: indexer(), grabUrlBuilder },
+  ) as MappedItem;
+  expect(item.enclosureType).toBe("application/x-nzb; charset=utf-8");
+  expect(item.enclosureLength).toBe("5000");
+  expect(item.sizeBytes).toBe(5000);
+});
+
+test("mapItem strips upstream apikey and userinfo before signing and preserves other query params", () => {
+  const { grabUrlBuilder, calls } = signingBuilder();
+  const item = mapItem(
+    parsedItem({
+      enclosure: {
+        url: "https://user:pass@alpha.example/nzb/1?i=123&apikey=upstream-secret-key&r=abc",
+        type: "application/x-nzb",
+      },
+    }),
+    { indexer: indexer(), grabUrlBuilder },
+  ) as MappedItem;
+  expect(item).not.toBeNull();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].url).not.toContain("upstream-secret-key");
+  expect(calls[0].url).not.toContain("user:pass");
+  expect(calls[0].url).not.toContain("apikey");
+  expect(calls[0].url).toContain("i=123");
+  expect(calls[0].url).toContain("r=abc");
+  expect(item.upstreamUrl).not.toContain("upstream-secret-key");
+  expect(item.upstreamUrl).not.toContain("user:pass");
+  const parsedUrl = new URL(calls[0].url);
+  expect(parsedUrl.searchParams.get("i")).toBe("123");
+  expect(parsedUrl.searchParams.get("r")).toBe("abc");
+});
+
+test("mapItem drops foreign-origin, non-http, missing, and malformed enclosures", () => {
+  const { grabUrlBuilder, calls } = signingBuilder();
+  const badUrls = [
+    "https://evil.example/nzb/1",
+    "http://alpha.example/nzb/1",
+    "ftp://alpha.example/nzb/1",
+    "javascript:alert(1)",
+    "https://alpha.example.evil.example/nzb/1",
+    "not a url",
+  ];
+  for (const url of badUrls) {
+    const result = mapItem(parsedItem({ enclosure: { url, type: "application/x-nzb" } }), {
+      indexer: indexer(),
+      grabUrlBuilder,
+    });
+    expect(result).toBeNull();
+  }
+  expect(
+    mapItem({ ...parsedItem(), enclosure: undefined }, { indexer: indexer(), grabUrlBuilder }),
+  ).toBeNull();
+  expect(calls).toHaveLength(0);
+});
+
+test("mapItem accepts same-origin relative enclosure URLs", () => {
+  const { grabUrlBuilder, calls } = signingBuilder();
+  const item = mapItem(
+    parsedItem({ enclosure: { url: "/nzb/relative?i=1", type: "application/x-nzb" } }),
+    { indexer: indexer(), grabUrlBuilder },
+  );
+  expect(item).not.toBeNull();
+  expect(calls[0].url).toBe("https://alpha.example/nzb/relative?i=1");
+});
+
+test("mapItem drops items whose signed aggregator URL exceeds 2048 characters", () => {
+  const prefix = "https://nzb.example.com/api?t=get&guid=";
+  const oversizedBuilder = ({ indexer: idx, url }: { indexer: ResolvedIndexer; url: string }) =>
+    `${prefix}${"a".repeat(2048)}${idx.name}${url.length}`;
+  const result = mapItem(parsedItem(), {
+    indexer: indexer(),
+    grabUrlBuilder: oversizedBuilder,
+  });
+  expect(result).toBeNull();
+
+  const exact = "x".repeat(2048);
+  const exactResult = mapItem(parsedItem(), {
+    indexer: indexer(),
+    grabUrlBuilder: () => exact,
+  });
+  expect(exactResult).not.toBeNull();
+});
+
+test("mapItem handles missing builder result and builder throwing by dropping item", () => {
+  expect(mapItem(parsedItem(), { indexer: indexer(), grabUrlBuilder: () => null })).toBeNull();
+  expect(
+    mapItem(parsedItem(), {
+      indexer: indexer(),
+      grabUrlBuilder: () => {
+        throw new Error("boom");
+      },
+    }),
+  ).toBeNull();
+});

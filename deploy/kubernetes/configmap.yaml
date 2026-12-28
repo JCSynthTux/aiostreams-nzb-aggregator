@@ -1,0 +1,42 @@
+# Example ConfigMap for aiostreams-nzb-aggregator (non-secret settings only).
+# Replace placeholder hosts and names before applying. Secrets (client API keys,
+# grabSecret, upstream indexer API keys) belong in the Secret manifest, not here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aiostreams-nzb-aggregator-config
+  labels:
+    app.kubernetes.io/name: aiostreams-nzb-aggregator
+data:
+  config.yaml: |
+    server:
+      # Overridden by the PORT environment variable in the Deployment.
+      port: 8080
+      # Set this to the external URL clients (AIOStreams) use to reach the
+      # aggregator. Required behind TLS-terminating reverse proxies.
+      publicBaseUrl: https://nzb.example.com
+      name: aiostreams-nzb-aggregator
+
+    aggregator:
+      searchTimeoutMs: 10000
+      maxResults: 1000
+      grabLinkTtlHours: 24
+      # Optional global proxy for upstream requests (placeholders only):
+      # proxyUrl: "http://proxyuser:proxypass@proxy.example.com:8080"
+
+    indexers:
+      - name: miatrix-example
+        url: https://nzb.example.net
+        apiPath: /api
+        enabled: true
+        priority: 10
+        catMode: passthrough
+      - name: althub-example
+        url: https://api.althub.example.com
+        apiPath: /api
+        enabled: true
+        priority: 20
+        catMode: passthrough
+        catMap:
+          "2000": "2040"
+          "5000": "5030"

@@ -1,0 +1,574 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ConfigError,
+  DEFAULT_CATS,
+  loadRuntimeConfig,
+  PUBLIC_BASE_URL_UNSET_WARNING,
+  type RuntimeConfig,
+  redactPath,
+  validateHost,
+  warnIfPublicBaseUrlUnset,
+} from "./config";
+
+const CLIENT_KEY = "client-key-super-secret-1";
+const GRAB_SECRET = "grab-secret-that-is-at-least-32-characters-long";
+const UPSTREAM_KEY = "upstream-alpha-secret-key";
+const PROXY_URL = "http://proxy-user:proxy-pass@proxy.example:8080";
+
+interface FixtureOptions {
+  config?: unknown;
+  secrets?: unknown;
+  configText?: string;
+  secretsText?: string;
+}
+
+function withFixture<T>(options: FixtureOptions, run: (env: Record<string, string>) => T): T {
+  const dir = mkdtempSync(join(tmpdir(), "nzb-config-test-"));
+  const configPath = join(dir, "config.yaml");
+  const secretsPath = join(dir, "secrets.yaml");
+  try {
+    if (options.configText !== undefined) {
+      writeFileSync(configPath, options.configText);
+    } else {
+      writeFileSync(configPath, Bun.YAML.stringify(options.config));
+    }
+    if (options.secretsText !== undefined) {
+      writeFileSync(secretsPath, options.secretsText);
+    } else if (options.secrets !== undefined) {
+      writeFileSync(secretsPath, Bun.YAML.stringify(options.secrets));
+    }
+    return run({ CONFIG_PATH: configPath, SECRETS_PATH: secretsPath });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function baseConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    indexers: [{ name: "alpha", url: "https://alpha.example" }],
+    ...overrides,
+  };
+}
+
+function baseSecrets(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    auth: { apiKeys: [CLIENT_KEY] },
+    grabSecret: GRAB_SECRET,
+    indexers: [{ name: "alpha", apiKey: UPSTREAM_KEY }],
+    ...overrides,
+  };
+}
+
+function captureLogger(): {
+  logger: { warn(msg: string, fields?: Record<string, unknown>): void };
+  warnings: Array<{ msg: string; fields?: Record<string, unknown> }>;
+} {
+  const warnings: Array<{ msg: string; fields?: Record<string, unknown> }> = [];
+  return {
+    logger: {
+      warn(msg, fields) {
+        warnings.push({ msg, fields });
+      },
+    },
+    warnings,
+  };
+}
+
+function expectConfigError(run: () => unknown, forbidden: string[] = []): ConfigError {
+  let caught: unknown;
+  try {
+    run();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ConfigError);
+  const configError = caught as ConfigError;
+  for (const value of forbidden) {
+    expect(configError.message).not.toContain(value);
+  }
+  return configError;
+}
+
+test("defaults are applied when optional settings are omitted", () => {
+  const config = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  );
+  expect(config.server.port).toBe(8080);
+  expect(config.server.name).toBe("aiostreams-nzb-aggregator");
+  expect(config.server.publicBaseUrl).toBeUndefined();
+  expect(config.aggregator.searchTimeoutMs).toBe(10000);
+  expect(config.aggregator.maxResults).toBe(1000);
+  expect(config.aggregator.grabLinkTtlHours).toBe(24);
+  expect(config.aggregator.upstreamUserAgent).toMatch(/Mozilla\/5\.0/);
+  expect(config.aggregator.proxyUrl).toBeUndefined();
+  expect(config.aggregator.defaultCats).toBe(DEFAULT_CATS);
+  expect(config.auth.apiKeys).toEqual([CLIENT_KEY]);
+  expect(config.grabSecret).toBe(GRAB_SECRET);
+  expect(config.logLevel).toBe("info");
+  expect(config.indexers).toHaveLength(1);
+  const alpha = config.indexers[0];
+  expect(alpha).toMatchObject({
+    name: "alpha",
+    url: "https://alpha.example",
+    apiPath: "/api",
+    enabled: true,
+    timeoutMs: 10000,
+    priority: 100,
+    catMode: "passthrough",
+    apiKey: UPSTREAM_KEY,
+  });
+  expect(alpha.userAgent).toBe(config.aggregator.upstreamUserAgent);
+  expect(alpha.proxyUrl).toBeUndefined();
+  expect(alpha.catMap).toBeUndefined();
+});
+
+test("environment variables override port, log level, and file paths", () => {
+  const config = withFixture(
+    {
+      config: baseConfig({
+        server: { port: 8080, publicBaseUrl: "https://nzb.example.com/" },
+      }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig({ ...env, PORT: "9090", LOG_LEVEL: "debug" }),
+  );
+  expect(config.server.port).toBe(9090);
+  expect(config.logLevel).toBe("debug");
+  expect(config.server.publicBaseUrl).toBe("https://nzb.example.com");
+});
+
+test("invalid PORT values fail startup naming PORT without secrets", () => {
+  for (const badPort of ["not-a-port", "0", "65536", "", "80.5", " 80"]) {
+    withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig({ ...env, PORT: badPort }),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+      );
+      expect(error.message).toContain("PORT");
+    });
+  }
+});
+
+test("invalid LOG_LEVEL fails startup naming LOG_LEVEL", () => {
+  withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) => {
+    const error = expectConfigError(
+      () => loadRuntimeConfig({ ...env, LOG_LEVEL: "verbose" }),
+      [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+    );
+    expect(error.message).toContain("LOG_LEVEL");
+  });
+});
+
+test("publicBaseUrl unset logs startup warning and helper warns", () => {
+  const capture = captureLogger();
+  withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) => {
+    const config = loadRuntimeConfig(env, capture.logger);
+    expect(capture.warnings).toHaveLength(1);
+    expect(capture.warnings[0].msg).toBe(PUBLIC_BASE_URL_UNSET_WARNING);
+    expect(capture.warnings[0].msg).toContain("publicBaseUrl");
+    expect(capture.warnings[0].msg).toContain("Host");
+    capture.warnings.length = 0;
+    warnIfPublicBaseUrlUnset(config, capture.logger);
+    expect(capture.warnings).toHaveLength(1);
+  });
+  const captureSet = captureLogger();
+  withFixture(
+    {
+      config: baseConfig({
+        server: { publicBaseUrl: "https://nzb.example.com" },
+      }),
+      secrets: baseSecrets(),
+    },
+    (env) => {
+      loadRuntimeConfig(env, captureSet.logger);
+      expect(captureSet.warnings).toHaveLength(0);
+    },
+  );
+});
+
+test("per-indexer proxy precedence and User-Agent overrides resolve correctly", () => {
+  const config = withFixture(
+    {
+      config: baseConfig({
+        server: { publicBaseUrl: "https://nzb.example.com" },
+        aggregator: {
+          proxyUrl: PROXY_URL,
+          upstreamUserAgent: "GlobalAgent/1.0",
+          searchTimeoutMs: 500,
+        },
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example/",
+            proxyUrl: "http://alpha-proxy.example:3128",
+            userAgent: "IndexerAgent/1.0",
+            timeoutMs: 200,
+            priority: 10,
+            catMode: "strip",
+            catMap: { "2000": "2040" },
+          },
+          { name: "beta", url: "https://beta.example" },
+          { name: "gamma", url: "https://gamma.example", proxyUrl: "" },
+          { name: "delta", url: "https://delta.example", enabled: false },
+        ],
+      }),
+      secrets: baseSecrets({
+        indexers: [
+          { name: "alpha", apiKey: "alpha-key" },
+          { name: "beta", apiKey: "beta-key" },
+          { name: "gamma", apiKey: "gamma-key" },
+        ],
+      }),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+
+  const [alpha, beta, gamma, delta] = config.indexers;
+  expect(alpha.url).toBe("https://alpha.example");
+  expect(alpha.proxyUrl).toBe("http://alpha-proxy.example:3128");
+  expect(alpha.userAgent).toBe("IndexerAgent/1.0");
+  expect(alpha.timeoutMs).toBe(200);
+  expect(alpha.priority).toBe(10);
+  expect(alpha.catMode).toBe("strip");
+  expect(alpha.catMap).toEqual({ "2000": "2040" });
+  expect(beta.proxyUrl).toBe(PROXY_URL);
+  expect(beta.userAgent).toBe("GlobalAgent/1.0");
+  expect(beta.timeoutMs).toBe(500);
+  expect(gamma.proxyUrl).toBeUndefined();
+  expect(delta.enabled).toBe(false);
+  expect(delta.apiKey).toBe("");
+});
+
+test("global empty proxy and absent proxy resolve to direct connections", () => {
+  const config = withFixture(
+    {
+      config: baseConfig({
+        aggregator: { proxyUrl: "" },
+        indexers: [{ name: "alpha", url: "https://alpha.example" }],
+      }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(config.aggregator.proxyUrl).toBeUndefined();
+  expect(config.indexers[0].proxyUrl).toBeUndefined();
+});
+
+test("disabled indexer may omit API key and unmatched secrets are ignored", () => {
+  const config = withFixture(
+    {
+      config: {
+        indexers: [{ name: "beta", url: "https://beta.example", enabled: false }],
+      },
+      secrets: baseSecrets({
+        indexers: [
+          { name: "beta", apiKey: "" },
+          { name: "unmatched", apiKey: "unmatched-secret-key" },
+        ],
+      }),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(config.indexers).toHaveLength(1);
+  expect(config.indexers[0].enabled).toBe(false);
+  expect(config.indexers[0].apiKey).toBe("");
+});
+
+test("enabled indexer missing API key fails naming the indexer", () => {
+  withFixture(
+    {
+      config: baseConfig(),
+      secrets: baseSecrets({ indexers: [] }),
+    },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig(env),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+      );
+      expect(error.message).toContain("alpha");
+      expect(error.message).toContain("API key");
+    },
+  );
+});
+
+test("missing secrets file fails naming the path without secret values", () => {
+  withFixture(
+    {
+      config: baseConfig(),
+      secrets: baseSecrets(),
+    },
+    (env) => {
+      const missingPath = join(env.CONFIG_PATH, "does-not-exist-secrets.yaml");
+      const error = expectConfigError(
+        () => loadRuntimeConfig({ ...env, SECRETS_PATH: missingPath }),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+      );
+      expect(error.message).toContain(missingPath);
+    },
+  );
+});
+
+test("malformed YAML in config and secrets fails with parse error without values", () => {
+  withFixture(
+    {
+      configText: "server:\n  port: [unterminated\n",
+      secrets: baseSecrets(),
+    },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig(env),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+      );
+      expect(error.message.toLowerCase()).toContain("yaml");
+    },
+  );
+  withFixture(
+    {
+      config: baseConfig(),
+      secretsText: `auth:\n  apiKeys: [${CLIENT_KEY}\n`,
+    },
+    (env) => {
+      const error = expectConfigError(() => loadRuntimeConfig(env), [CLIENT_KEY]);
+      expect(error.message.toLowerCase()).toContain("yaml");
+    },
+  );
+});
+
+test("empty client API keys and blank keys abort startup", () => {
+  withFixture({ config: baseConfig(), secrets: baseSecrets({ auth: { apiKeys: [] } }) }, (env) => {
+    const error = expectConfigError(
+      () => loadRuntimeConfig(env),
+      [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+    );
+    expect(error.message).toContain("apiKeys");
+  });
+  withFixture(
+    { config: baseConfig(), secrets: baseSecrets({ auth: { apiKeys: [CLIENT_KEY, "   "] } }) },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig(env),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+      );
+      expect(error.message).toContain("apiKeys");
+    },
+  );
+});
+
+test("missing or short grabSecret aborts startup without leaking secrets", () => {
+  withFixture(
+    {
+      config: baseConfig(),
+      secrets: {
+        auth: { apiKeys: [CLIENT_KEY] },
+        indexers: [{ name: "alpha", apiKey: UPSTREAM_KEY }],
+      },
+    },
+    (env) => {
+      const error = expectConfigError(() => loadRuntimeConfig(env), [CLIENT_KEY, UPSTREAM_KEY]);
+      expect(error.message).toContain("grabSecret");
+    },
+  );
+  const shortSecret = "too-short-secret";
+  withFixture(
+    {
+      config: baseConfig(),
+      secrets: baseSecrets({ grabSecret: shortSecret }),
+    },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig(env),
+        [CLIENT_KEY, UPSTREAM_KEY, shortSecret],
+      );
+      expect(error.message).toContain("grabSecret");
+    },
+  );
+});
+
+test("invalid numeric configuration, URLs, catMode, and duplicate names are rejected", () => {
+  const cases: Array<{ label: string; config: unknown; configText?: string }> = [
+    { label: "port too large", config: baseConfig({ server: { port: 70000 } }) },
+    { label: "port zero", config: baseConfig({ server: { port: 0 } }) },
+    { label: "maxResults zero", config: baseConfig({ aggregator: { maxResults: 0 } }) },
+    { label: "searchTimeoutMs zero", config: baseConfig({ aggregator: { searchTimeoutMs: 0 } }) },
+    { label: "ttl zero", config: baseConfig({ aggregator: { grabLinkTtlHours: 0 } }) },
+    {
+      label: "ftp indexer url",
+      config: baseConfig({ indexers: [{ name: "alpha", url: "ftp://alpha.example" }] }),
+    },
+    {
+      label: "relative indexer url",
+      config: baseConfig({ indexers: [{ name: "alpha", url: "/api" }] }),
+    },
+    {
+      label: "invalid proxy",
+      config: baseConfig({ aggregator: { proxyUrl: "socks9://proxy.example" } }),
+    },
+    {
+      label: "invalid publicBaseUrl",
+      config: baseConfig({ server: { publicBaseUrl: "ftp://nzb.example" } }),
+    },
+    {
+      label: "publicBaseUrl with query",
+      config: baseConfig({ server: { publicBaseUrl: "https://nzb.example/?x=1" } }),
+    },
+    {
+      label: "invalid catMode",
+      config: baseConfig({
+        indexers: [{ name: "alpha", url: "https://alpha.example", catMode: "map" }],
+      }),
+    },
+    {
+      label: "apiPath without slash",
+      config: baseConfig({
+        indexers: [{ name: "alpha", url: "https://alpha.example", apiPath: "api" }],
+      }),
+    },
+    {
+      label: "blank indexer name",
+      config: baseConfig({ indexers: [{ name: "  ", url: "https://alpha.example" }] }),
+    },
+    {
+      label: "duplicate indexer names",
+      config: baseConfig({
+        indexers: [
+          { name: "alpha", url: "https://alpha.example" },
+          { name: "alpha", url: "https://beta.example" },
+        ],
+      }),
+    },
+    {
+      label: "root not mapping",
+      config: ["not", "a", "mapping"],
+    },
+  ];
+
+  for (const testCase of cases) {
+    withFixture(
+      {
+        config: testCase.config,
+        configText: testCase.configText,
+        secrets: baseSecrets({
+          indexers: [
+            { name: "alpha", apiKey: UPSTREAM_KEY },
+            { name: "beta", apiKey: "beta-key" },
+          ],
+        }),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message.length).toBeGreaterThan(0);
+        if (testCase.label === "duplicate indexer names") {
+          expect(error.message).toContain("alpha");
+        }
+      },
+    );
+  }
+});
+
+test("configuration changes on disk require restart and do not mutate loaded config", () => {
+  withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) => {
+    const loaded = loadRuntimeConfig(env);
+    expect(loaded.server.port).toBe(8080);
+    expect(loaded.server.name).toBe("aiostreams-nzb-aggregator");
+
+    writeFileSync(
+      env.CONFIG_PATH,
+      Bun.YAML.stringify(
+        baseConfig({
+          server: { port: 9090, name: "Changed Name" },
+        }),
+      ),
+    );
+
+    expect(loaded.server.port).toBe(8080);
+    expect(loaded.server.name).toBe("aiostreams-nzb-aggregator");
+    const reloaded = loadRuntimeConfig(env);
+    expect(reloaded.server.port).toBe(9090);
+    expect(reloaded.server.name).toBe("Changed Name");
+  });
+});
+
+test("validation errors never echo proxy credentials or secret values", () => {
+  withFixture(
+    {
+      config: baseConfig({
+        aggregator: { proxyUrl: PROXY_URL },
+      }),
+      secrets: baseSecrets({ grabSecret: "short" }),
+    },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig(env),
+        [CLIENT_KEY, UPSTREAM_KEY, PROXY_URL, "proxy-pass", "proxy-user"],
+      );
+      expect(error.message).toContain("grabSecret");
+    },
+  );
+  withFixture(
+    {
+      config: baseConfig({
+        aggregator: { proxyUrl: "http://user:secretproxy@host:999999" },
+      }),
+      secrets: baseSecrets(),
+    },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig(env),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY, "secretproxy", "user:"],
+      );
+      expect(error.message).not.toContain("http://");
+    },
+  );
+});
+
+test("config exposes redactPath helper from logger", () => {
+  expect(redactPath("/api?t=movie&apikey=secret&limit=10")).toBe("/api?t=movie&limit=10");
+});
+
+test("validateHost accepts hostname[:port] and IPv6 bracketed hosts and rejects malformed values", () => {
+  expect(validateHost("nzb.local:8080")).toBe("nzb.local:8080");
+  expect(validateHost("nzb.example.com")).toBe("nzb.example.com");
+  expect(validateHost("localhost")).toBe("localhost");
+  expect(validateHost("127.0.0.1:8080")).toBe("127.0.0.1:8080");
+  expect(validateHost("[::1]:8080")).toBe("[::1]:8080");
+  expect(validateHost("[2001:db8::1]")).toBe("[2001:db8::1]");
+
+  const invalid = [
+    undefined,
+    null,
+    "",
+    "evil.example/path",
+    "https://evil.example",
+    "user@evil.example",
+    "evil.example:99999",
+    "evil.example:0",
+    "evil.example:",
+    "evil.example:80:80",
+    " evil.example",
+    "evil.example ",
+    "evil.example\r\nX: y",
+    "evil..example",
+    "-evil.example",
+    "evil-.example",
+    "evil_example",
+    "[::1",
+    "::1",
+    "evil.example/path:80",
+  ];
+  for (const host of invalid) {
+    expect(validateHost(host)).toBeNull();
+  }
+});
+
+test("RuntimeConfig type exposes expected shape", () => {
+  const config = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  ) satisfies RuntimeConfig;
+  expect(config.indexers[0].catMode).toBe("passthrough");
+});

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: aiostreams-nzb-aggregator
+  labels:
+    app.kubernetes.io/name: aiostreams-nzb-aggregator
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: aiostreams-nzb-aggregator
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

@@ -1,0 +1,110 @@
+# Spec Delta
+
+## Purpose
+
+Defines the Prometheus metrics exposed by the aggregator so operators can observe request volume and latency per upstream indexer, which indexers fail and why, and which indexer supplies NZB downloads.
+
+## ADDED Requirements
+
+### Requirement: Unauthenticated Prometheus metrics endpoint
+The aggregator SHALL expose `GET /metrics` without requiring authentication. The response MUST have HTTP 200 and Prometheus text exposition format content type (`text/plain; version=0.0.4; charset=utf-8`) and MUST include `# HELP` and `# TYPE` lines for every defined metric family. Unlabeled counters MUST be exposed at 0 on a fresh process, and labeled series MUST appear once observed.
+
+#### Scenario: Metrics scraped without API key
+- **GIVEN** a running aggregator with no client API key supplied
+- **WHEN** a client sends `GET /metrics`
+- **THEN** the response has HTTP status 200
+- **AND** the Content-Type is Prometheus text format version 0.0.4
+- **AND** the body contains `# HELP` and `# TYPE` lines for the aggregator metric families
+- **AND** `aggregator_searches_total 0` is present on a fresh process
+
+#### Scenario: Metrics do not require or reveal auth
+- **GIVEN** client API keys are configured
+- **WHEN** a client sends `GET /metrics`
+- **THEN** no authentication challenge or error is returned
+- **AND** the metrics body contains none of the configured keys
+
+### Requirement: Indexer request metrics
+The aggregator SHALL expose `aggregator_indexer_requests_total` as a counter labeled `{indexer,status}`, `aggregator_indexer_request_duration_seconds` as a histogram labeled `{indexer}`, and `aggregator_active_upstream_requests` as a gauge labeled `{indexer}`. `status` MUST be one of `success`, `error`, or `timeout`. Every upstream request to an indexer MUST increment the request counter for its outcome, observe the duration histogram in seconds, and increment then decrement the active gauge.
+
+#### Scenario: Successful upstream request recorded
+- **GIVEN** an enabled indexer `alpha` responds successfully
+- **WHEN** a search is performed
+- **THEN** `aggregator_indexer_requests_total{indexer="alpha",status="success"}` increases by 1
+- **AND** `aggregator_indexer_request_duration_seconds` has `_bucket`, `_sum`, and `_count` output for `indexer="alpha"`
+- **AND** `aggregator_active_upstream_requests{indexer="alpha"}` is 0 after the search completes
+
+#### Scenario: Timed-out upstream request recorded
+- **GIVEN** indexer `alpha` times out during a search
+- **WHEN** the timeout is enforced
+- **THEN** `aggregator_indexer_requests_total{indexer="alpha",status="timeout"}` increases by 1
+- **AND** `aggregator_active_upstream_requests{indexer="alpha"}` returns to 0
+
+#### Scenario: Active gauge reflects in-flight requests
+- **GIVEN** an upstream request to indexer `alpha` is in progress
+- **WHEN** metrics are scraped before the request completes
+- **THEN** `aggregator_active_upstream_requests{indexer="alpha"}` is at least 1
+
+### Requirement: Indexer error metrics
+The aggregator SHALL expose `aggregator_indexer_errors_total` as a counter labeled `{indexer,reason}`. `reason` MUST be limited to `timeout`, `network`, `http_status`, or `invalid_response`. Each failed upstream request MUST increment the counter for exactly one matching reason category. Mapping-time item rejection (a foreign-origin enclosure URL or an oversized signed grab URL) MUST also increment `aggregator_indexer_errors_total{indexer,reason="invalid_response"}` for the source indexer.
+
+#### Scenario: HTTP status error counted
+- **GIVEN** indexer `alpha` returns HTTP 503 to an upstream request
+- **WHEN** the aggregator classifies the failure
+- **THEN** `aggregator_indexer_errors_total{indexer="alpha",reason="http_status"}` increases by 1
+
+#### Scenario: Invalid response error counted
+- **GIVEN** indexer `beta` returns unparseable XML
+- **WHEN** the aggregator classifies the failure
+- **THEN** `aggregator_indexer_errors_total{indexer="beta",reason="invalid_response"}` increases by 1
+- **AND** no `reason` label value outside the four allowed values is emitted
+
+#### Scenario: Rejected mapping item counted as invalid response
+- **GIVEN** indexer `alpha` returns an item whose enclosure URL is on a foreign origin or would produce an oversized signed grab URL
+- **WHEN** the aggregator drops the item during mapping
+- **THEN** `aggregator_indexer_errors_total{indexer="alpha",reason="invalid_response"}` increases by 1
+
+### Requirement: Search metrics
+The aggregator SHALL expose `aggregator_searches_total` as an unlabeled counter, `aggregator_search_duration_seconds` as an unlabeled histogram, and `aggregator_search_results_total` as a counter labeled `{indexer}`. Each accepted client search MUST increment `aggregator_searches_total` once and observe the total search duration; each successful upstream indexer response MUST add its parsed item count to `aggregator_search_results_total{indexer}` before deduplication.
+
+#### Scenario: Search counts and per-indexer result counts
+- **GIVEN** indexer `alpha` returns 2 parsed items, indexer `beta` returns 3 parsed items, and indexer `gamma` fails
+- **WHEN** a client performs one search
+- **THEN** `aggregator_searches_total` increases by 1
+- **AND** `aggregator_search_duration_seconds` records one observation
+- **AND** `aggregator_search_results_total{indexer="alpha"}` increases by 2
+- **AND** `aggregator_search_results_total{indexer="beta"}` increases by 3
+- **AND** `aggregator_search_results_total{indexer="gamma"}` does not increase
+
+### Requirement: Grab metrics
+The aggregator SHALL expose `aggregator_grabs_total` as a counter labeled `{indexer}` and `aggregator_grab_duration_seconds` as a histogram labeled `{indexer}`. A successful NZB retrieval MUST increment the grab counter for the resolved indexer and observe the grab duration in seconds; failed grabs MUST NOT increment the grab counter.
+
+#### Scenario: Successful NZB download counted per indexer
+- **GIVEN** a valid grab link for indexer `alpha`
+- **WHEN** the upstream NZB fetch succeeds and is streamed to the client
+- **THEN** `aggregator_grabs_total{indexer="alpha"}` increases by 1
+- **AND** `aggregator_grab_duration_seconds` has a new observation for `indexer="alpha"`
+
+#### Scenario: Failed grab not counted as successful download
+- **GIVEN** a valid grab link for indexer `alpha` and the upstream returns HTTP 500
+- **WHEN** the grab fails
+- **THEN** `aggregator_grabs_total{indexer="alpha"}` does not increase
+- **AND** the upstream error is visible in `aggregator_indexer_errors_total`
+
+### Requirement: Low-cardinality label policy
+Metric label names and values SHALL be restricted to configured indexer names, the `status` enum, and the `reason` enum defined in this spec. Metrics MUST NOT include labels for API keys, request parameters, search queries, titles, GUIDs, client IP addresses, User-Agent strings, or upstream URLs. Indexer label values MUST come only from configured indexer names.
+
+#### Scenario: Request inputs do not create metric series
+- **GIVEN** clients search for many different query strings using different API keys and User-Agents
+- **WHEN** `/metrics` is scraped
+- **THEN** all `indexer` label values belong to configured indexer names
+- **AND** no label value contains a search query, API key, GUID, or User-Agent
+- **AND** only the documented label names appear on aggregator metrics
+
+### Requirement: Process-local metrics lifecycle
+Metrics SHALL be maintained in process memory and exposed only via `/metrics`. Starting a new process MUST begin with zero counters and empty histograms; metrics MUST NOT be persisted to disk.
+
+#### Scenario: Restart resets metrics
+- **GIVEN** a process that has served searches and recorded nonzero counters
+- **WHEN** the process restarts with the same configuration
+- **THEN** `aggregator_searches_total` is 0 again
+- **AND** no metrics history is loaded from disk

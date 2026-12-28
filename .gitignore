@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+coverage/
+*.tsbuildinfo
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Local secrets and configuration overrides
+config/secrets*.local*
+config/*.local*
+
+# Real configuration and secrets files (never commit)
+config.yaml
+config.*.yaml
+secrets.yaml
+secrets.*.yaml
+*.local.yaml
+/config/
+/secrets/
+!config.example.yaml
+!secrets.example.yaml
+
+# Tooling / agent scratch space
+.slim/deepwork/
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+bun-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

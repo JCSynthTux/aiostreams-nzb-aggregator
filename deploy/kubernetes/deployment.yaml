@@ -1,0 +1,101 @@
+# Example Deployment for aiostreams-nzb-aggregator.
+# The container image runs as the non-root `bun` user (UID/GID 1000 in
+# oven/bun images). Config and secrets are mounted read-only at the container
+# defaults /config/config.yaml and /secrets/secrets.yaml; the root filesystem
+# is read-only because the service writes nothing.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aiostreams-nzb-aggregator
+  labels:
+    app.kubernetes.io/name: aiostreams-nzb-aggregator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aiostreams-nzb-aggregator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aiostreams-nzb-aggregator
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: aggregator
+          # Replace with your built and pushed image reference.
+          image: aiostreams-nzb-aggregator:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+            - name: CONFIG_PATH
+              value: /config/config.yaml
+            - name: SECRETS_PATH
+              value: /secrets/secrets.yaml
+            - name: LOG_LEVEL
+              value: info
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: secrets
+              mountPath: /secrets
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: aiostreams-nzb-aggregator-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        - name: secrets
+          secret:
+            secretName: aiostreams-nzb-aggregator-secrets
+            defaultMode: 0400
+            items:
+              - key: secrets.yaml
+                path: secrets.yaml

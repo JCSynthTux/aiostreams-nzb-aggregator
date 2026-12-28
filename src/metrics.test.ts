@@ -1,0 +1,227 @@
+import { expect, test } from "bun:test";
+import {
+  createAggregatorMetrics,
+  createRegistry,
+  UPSTREAM_ERROR_REASONS,
+  UPSTREAM_STATUSES,
+} from "./metrics";
+
+const AGGREGATOR_METRIC_NAMES = [
+  "aggregator_indexer_requests_total",
+  "aggregator_indexer_request_duration_seconds",
+  "aggregator_indexer_errors_total",
+  "aggregator_active_upstream_requests",
+  "aggregator_search_results_total",
+  "aggregator_grabs_total",
+  "aggregator_grab_duration_seconds",
+  "aggregator_searches_total",
+  "aggregator_search_duration_seconds",
+];
+
+test("fresh registry renders unlabeled counters at zero and HELP/TYPE lines", () => {
+  const registry = createRegistry();
+  createAggregatorMetrics(registry);
+  const rendered = registry.render();
+
+  for (const name of AGGREGATOR_METRIC_NAMES) {
+    expect(rendered).toContain(`# HELP ${name} `);
+    expect(rendered).toContain(`# TYPE ${name} `);
+  }
+  expect(rendered).toContain("aggregator_searches_total 0\n");
+  expect(registry.get("aggregator_searches_total")).toBe(0);
+  expect(rendered).toContain('aggregator_search_duration_seconds_bucket{le="+Inf"} 0');
+  expect(rendered).toContain("aggregator_search_duration_seconds_sum 0");
+  expect(rendered).toContain("aggregator_search_duration_seconds_count 0");
+});
+
+test("labeled counters, gauges, and histograms render Prometheus text 0.0.4", () => {
+  const registry = createRegistry();
+  const requests = registry.counter("aggregator_indexer_requests_total", "Total requests.", [
+    "indexer",
+    "status",
+  ]);
+  const active = registry.gauge("aggregator_active_upstream_requests", "Active.", ["indexer"]);
+  const duration = registry.histogram(
+    "aggregator_indexer_request_duration_seconds",
+    "Duration.",
+    ["indexer"],
+    [0.1, 0.5, 1],
+  );
+
+  expect(registry.render()).not.toContain("aggregator_indexer_requests_total{");
+  requests.inc(["alpha", "success"]);
+  requests.inc({ indexer: "alpha", status: "success" });
+  requests.inc(["beta", "error"]);
+  active.inc(["alpha"]);
+  active.inc(["alpha"]);
+  active.dec(["alpha"]);
+  duration.observe(0.05, ["alpha"]);
+  duration.observe(0.75, ["alpha"]);
+  duration.observe(2.0, ["alpha"]);
+
+  const rendered = registry.render();
+  expect(rendered).toContain(
+    'aggregator_indexer_requests_total{indexer="alpha",status="success"} 2',
+  );
+  expect(rendered).toContain('aggregator_indexer_requests_total{indexer="beta",status="error"} 1');
+  expect(rendered).toContain('aggregator_active_upstream_requests{indexer="alpha"} 1');
+  expect(rendered).toContain(
+    'aggregator_indexer_request_duration_seconds_bucket{indexer="alpha",le="0.1"} 1',
+  );
+  expect(rendered).toContain(
+    'aggregator_indexer_request_duration_seconds_bucket{indexer="alpha",le="0.5"} 1',
+  );
+  expect(rendered).toContain(
+    'aggregator_indexer_request_duration_seconds_bucket{indexer="alpha",le="1"} 2',
+  );
+  expect(rendered).toContain(
+    'aggregator_indexer_request_duration_seconds_bucket{indexer="alpha",le="+Inf"} 3',
+  );
+  expect(rendered).toContain(
+    'aggregator_indexer_request_duration_seconds_sum{indexer="alpha"} 2.8',
+  );
+  expect(rendered).toContain(
+    'aggregator_indexer_request_duration_seconds_count{indexer="alpha"} 3',
+  );
+  expect(rendered).toContain("# TYPE aggregator_indexer_request_duration_seconds histogram");
+
+  expect(registry.get("aggregator_indexer_requests_total", ["alpha", "success"])).toBe(2);
+  expect(
+    registry.get("aggregator_indexer_requests_total", { indexer: "beta", status: "error" }),
+  ).toBe(1);
+  expect(registry.get("aggregator_active_upstream_requests", ["alpha"])).toBe(1);
+  expect(registry.get("aggregator_indexer_request_duration_seconds", ["alpha"])).toBe(3);
+  expect(registry.get("aggregator_indexer_requests_total", ["missing", "success"])).toBeUndefined();
+  expect(registry.get("unknown_metric")).toBeUndefined();
+});
+
+test("label values are escaped in exposition output", () => {
+  const registry = createRegistry();
+  const metric = registry.counter("test_counter", "Help with \\ and\nnewline", ["label"]);
+  metric.inc(['a"b\\c\nd']);
+  const rendered = registry.render();
+  expect(rendered).toContain("# HELP test_counter Help with \\\\ and\\nnewline");
+  expect(rendered).toContain('test_counter{label="a\\"b\\\\c\\nd"} 1');
+});
+
+test("new registry starts from zero", () => {
+  const first = createRegistry();
+  const firstMetrics = createAggregatorMetrics(first);
+  firstMetrics.searchesTotal.inc();
+  firstMetrics.searchesTotal.inc();
+  expect(first.get("aggregator_searches_total")).toBe(2);
+
+  const second = createRegistry();
+  createAggregatorMetrics(second);
+  expect(second.get("aggregator_searches_total")).toBe(0);
+  expect(second.render()).toContain("aggregator_searches_total 0\n");
+});
+
+test("typed aggregator helpers record all nine metric families", () => {
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry);
+
+  metrics.searchesTotal.inc();
+  metrics.searchDurationSeconds.observe(0.25);
+  metrics.searchResultsTotal.inc("alpha", 3);
+  metrics.indexerRequestsTotal.inc("alpha", "success");
+  metrics.indexerRequestDurationSeconds.observe("alpha", 0.125);
+  metrics.indexerErrorsTotal.inc("alpha", "http_status");
+  metrics.activeUpstreamRequests.inc("alpha");
+  metrics.activeUpstreamRequests.dec("alpha");
+  metrics.grabsTotal.inc("alpha");
+  metrics.grabDurationSeconds.observe("alpha", 0.5);
+
+  expect(registry.get("aggregator_searches_total")).toBe(1);
+  expect(registry.get("aggregator_search_duration_seconds")).toBe(1);
+  expect(registry.get("aggregator_search_results_total", ["alpha"])).toBe(3);
+  expect(registry.get("aggregator_indexer_requests_total", ["alpha", "success"])).toBe(1);
+  expect(registry.get("aggregator_indexer_request_duration_seconds", ["alpha"])).toBe(1);
+  expect(registry.get("aggregator_indexer_errors_total", ["alpha", "http_status"])).toBe(1);
+  expect(registry.get("aggregator_active_upstream_requests", ["alpha"])).toBe(0);
+  expect(registry.get("aggregator_grabs_total", ["alpha"])).toBe(1);
+  expect(registry.get("aggregator_grab_duration_seconds", ["alpha"])).toBe(1);
+
+  const rendered = registry.render();
+  expect(rendered).toContain('aggregator_search_results_total{indexer="alpha"} 3');
+  expect(rendered).toContain(
+    'aggregator_indexer_errors_total{indexer="alpha",reason="http_status"} 1',
+  );
+  expect(rendered).toContain('aggregator_grabs_total{indexer="alpha"} 1');
+  expect(rendered).toContain("aggregator_search_duration_seconds_count 1");
+});
+
+test("typed helpers reject unknown status and reason enum values", () => {
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry);
+  expect(() =>
+    metrics.indexerRequestsTotal.inc("alpha", "redirect" as (typeof UPSTREAM_STATUSES)[number]),
+  ).toThrow();
+  expect(() =>
+    metrics.indexerErrorsTotal.inc(
+      "alpha",
+      "bad_reason" as (typeof UPSTREAM_ERROR_REASONS)[number],
+    ),
+  ).toThrow();
+
+  for (const status of UPSTREAM_STATUSES) {
+    metrics.indexerRequestsTotal.inc("alpha", status);
+  }
+  for (const reason of UPSTREAM_ERROR_REASONS) {
+    metrics.indexerErrorsTotal.inc("alpha", reason);
+  }
+  expect(registry.get("aggregator_indexer_requests_total", ["alpha", "timeout"])).toBe(1);
+  expect(registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"])).toBe(1);
+});
+
+test("metrics reject unsupported labels and request-data labels", () => {
+  const registry = createRegistry();
+  const typed = createAggregatorMetrics(registry);
+  typed.indexerRequestsTotal.inc("alpha", "success");
+  typed.indexerErrorsTotal.inc("alpha", "network");
+  const rendered = registry.render();
+
+  const labelNames = new Set<string>();
+  for (const match of rendered.matchAll(/\{([^}]*)\}/g)) {
+    for (const pair of match[1].split(",")) {
+      const name = pair.split("=")[0];
+      if (name !== "le") {
+        labelNames.add(name);
+      }
+    }
+  }
+  expect([...labelNames].sort()).toEqual(["indexer", "reason", "status"]);
+
+  const raw = registry.counter("extra_labels_metric", "Help", ["indexer"]);
+  expect(() => raw.inc(["alpha"], 1)).not.toThrow();
+  expect(() => raw.inc(["a-query-value"], 1)).not.toThrow();
+  expect(() => raw.inc(["too", "many"], 1)).toThrow();
+  expect(() =>
+    registry.counter("should_not_accept", "Help", []).inc({ query: "matrix" }),
+  ).toThrow();
+  expect(rendered).not.toContain("matrix");
+});
+
+test("histogram unlabeled output has buckets sum and count", () => {
+  const registry = createRegistry();
+  const histogram = registry.histogram("h", "Help", [], [1, 5]);
+  histogram.observe(0.5);
+  histogram.observe(10);
+  const rendered = registry.render();
+  expect(rendered).toContain('h_bucket{le="1"} 1');
+  expect(rendered).toContain('h_bucket{le="5"} 1');
+  expect(rendered).toContain('h_bucket{le="+Inf"} 2');
+  expect(rendered).toContain("h_sum 10.5");
+  expect(rendered).toContain("h_count 2");
+});
+
+test("gauge supports set and decrement below zero like Prometheus gauges", () => {
+  const registry = createRegistry();
+  const gauge = registry.gauge("g", "Help", ["x"]);
+  gauge.set(5, ["a"]);
+  expect(registry.get("g", ["a"])).toBe(5);
+  gauge.dec(["a"], 2);
+  expect(registry.get("g", ["a"])).toBe(3);
+  gauge.inc(["a"], 4);
+  expect(registry.get("g", ["a"])).toBe(7);
+});

@@ -1,0 +1,174 @@
+# Spec Delta
+
+## Purpose
+
+Defines the aggregator's HTTP surface and operational behaviour: routing, public base URL resolution, health and readiness, structured logging with redaction, graceful shutdown, stateless deployment, port handling, and container runtime expectations.
+
+## ADDED Requirements
+
+### Requirement: HTTP route table and method handling
+The server SHALL serve `GET /api` (dispatching Newznab `t=caps`, search types, and `t=get`), `GET /metrics`, `GET /healthz`, and `GET /readyz`. Requests to unknown paths MUST return HTTP 404, and requests using an unsupported method on a known route MUST return HTTP 405 with an `Allow: GET` header. No other routes or admin endpoints are exposed.
+
+#### Scenario: Known routes respond
+- **WHEN** a client sends a supported `GET` request to `/api`, `/healthz`, `/readyz`, or `/metrics`
+- **THEN** the request is handled by the corresponding route rather than returning 404 or 405
+
+#### Scenario: Unknown path returns 404
+- **WHEN** a client sends `GET /admin`
+- **THEN** the response has HTTP status 404
+
+#### Scenario: Unsupported method returns 405
+- **WHEN** a client sends `POST /healthz`
+- **THEN** the response has HTTP status 405
+- **AND** the response includes the `Allow: GET` header
+
+### Requirement: Health and readiness endpoints
+`GET /healthz` SHALL return HTTP 200 without authentication whenever the process is alive. `GET /readyz` SHALL return HTTP 200 without authentication only after configuration and secrets have loaded successfully and the server is accepting requests, and MUST return HTTP 503 while the service is draining during shutdown. Neither endpoint may expose secrets or upstream details.
+
+#### Scenario: Health and readiness unauthenticated
+- **GIVEN** a running service with valid configuration
+- **WHEN** a client requests `GET /healthz` and `GET /readyz` without an API key
+- **THEN** both respond with HTTP 200
+- **AND** neither response requires or mentions API credentials
+
+#### Scenario: Readiness fails during shutdown drain
+- **GIVEN** the service has received a shutdown signal and is draining in-flight work
+- **WHEN** a client requests `GET /readyz`
+- **THEN** the response has HTTP status 503
+
+### Requirement: Public base URL resolution
+Enclosure URLs SHALL use `server.publicBaseUrl`, normalized by removing redundant trailing slashes, when configured. When unset, the aggregator MUST derive the origin from the inbound request's scheme and validated `Host` header. The aggregator MUST ignore `X-Forwarded-Proto` and `X-Forwarded-Host` headers for this purpose.
+
+#### Scenario: Configured public base URL wins
+- **GIVEN** `server.publicBaseUrl` is `https://nzb.example.com/`
+- **WHEN** a client searches using `Host: internal:8080`
+- **THEN** enclosure URLs begin with `https://nzb.example.com/api?t=get&`
+
+#### Scenario: Host fallback when public base URL unset
+- **GIVEN** `server.publicBaseUrl` is unset
+- **WHEN** a client sends `GET /api?t=movie&q=matrix` with `Host: nzb.local:8080` over HTTP
+- **THEN** enclosure URLs begin with `http://nzb.local:8080/api?t=get&`
+
+#### Scenario: Forwarded headers ignored
+- **GIVEN** `server.publicBaseUrl` is unset and a request includes `X-Forwarded-Host: spoof.example` and `X-Forwarded-Proto: https`
+- **WHEN** enclosure URLs are generated for that request
+- **THEN** the enclosure URLs use the request's direct scheme and `Host`
+- **AND** the enclosure URLs do not contain `spoof.example`
+
+### Requirement: Host header validation and public base URL warning
+When `server.publicBaseUrl` is unset, the aggregator MUST validate the `Host` header against a `hostname[:port]` shape (no scheme, path, userinfo, whitespace, or control characters) before using it in the fallback origin. A malformed or missing `Host` MUST cause `/api` requests to fail with HTTP 400 Newznab error code 200 instead of being embedded in enclosure URLs. A startup warning MUST be logged when `server.publicBaseUrl` is unset.
+
+#### Scenario: Malformed Host rejected for fallback origin
+- **GIVEN** `server.publicBaseUrl` is unset
+- **WHEN** a client sends `GET /api?t=movie&q=matrix` with a malformed `Host` header such as `evil.example/path`
+- **THEN** the response has HTTP status 400 with Newznab XML error code 200
+- **AND** no enclosure URL is generated from the malformed value
+
+#### Scenario: Startup warns when public base URL unset
+- **GIVEN** configuration omits `server.publicBaseUrl`
+- **WHEN** the service starts
+- **THEN** a startup warning log line states that `publicBaseUrl` is unset and enclosure URLs will use the request `Host`
+
+### Requirement: Structured JSON request logging
+The aggregator SHALL write structured JSON log lines to stdout, one JSON object per line. Every HTTP request MUST produce a log line containing at least `ts`, `level`, `msg`, `method`, `path`, `status`, and `duration_ms`. Log output MUST remain valid JSON lines at all configured log levels.
+
+#### Scenario: Request log contains required fields
+- **GIVEN** a running service logging at `info`
+- **WHEN** a client sends a request to a known route
+- **THEN** stdout receives at least one parseable JSON object for that request
+- **AND** the object contains `ts`, `level`, `msg`, `method`, `path`, `status`, and `duration_ms`
+- **AND** `status` and `duration_ms` reflect the response
+
+#### Scenario: Error responses are logged as JSON
+- **GIVEN** a client sends an unauthenticated request that returns HTTP 401
+- **WHEN** the request completes
+- **THEN** the request log line is valid JSON with `status` 401 and a numeric `duration_ms`
+
+### Requirement: Log secret redaction
+Request logs and error logs MUST NOT contain API keys, `grabSecret`, upstream indexer keys, or proxy credentials. Logged paths MUST retain only the path and query parameters `t`, `limit`, and `offset`, dropping every other query parameter (including `apikey` and `guid`). Authentication headers such as `X-Api-Key` MUST NOT be logged. Upstream failures MUST log indexer name and classification without full upstream URLs.
+
+#### Scenario: Query API key omitted from logged path
+- **GIVEN** a client sends `GET /api?t=caps&apikey=super-secret-client-key`
+- **WHEN** the request is logged
+- **THEN** the `path` field contains `t=caps`
+- **AND** the `path` field does not contain `apikey` at all
+- **AND** no log line contains `super-secret-client-key`
+
+#### Scenario: Allowlisted query parameters retained and others dropped
+- **GIVEN** a client sends `GET /api?t=movie&q=matrix&limit=25&offset=5&guid=secret-token&custom=secret-value`
+- **WHEN** the request is logged
+- **THEN** the `path` field retains `t`, `limit=25`, and `offset=5`
+- **AND** the `path` field omits `guid`, `q`, and `custom` parameters
+
+#### Scenario: Header API key and upstream secrets omitted
+- **GIVEN** a client authenticates with `X-Api-Key: header-secret-key` and an upstream indexer fails with a URL containing `apikey=upstream-secret-key`
+- **WHEN** the request and failure are logged
+- **THEN** no log line contains `header-secret-key` or `upstream-secret-key`
+- **AND** the failure log identifies the indexer name and failure reason
+
+### Requirement: Log level filtering
+The aggregator SHALL read `LOG_LEVEL` from the environment, accepting `debug`, `info`, `warn`, and `error`, defaulting to `info`. Log lines below the configured severity MUST be suppressed. An invalid `LOG_LEVEL` value MUST fail startup with a clear error.
+
+#### Scenario: Warn level suppresses info request logs
+- **GIVEN** the service starts with `LOG_LEVEL=warn`
+- **WHEN** a client sends a successful request that would log at `info`
+- **THEN** no `info`-level request log line is emitted
+- **AND** warning or error events are still emitted as JSON
+
+#### Scenario: Invalid log level aborts startup
+- **GIVEN** `LOG_LEVEL=verbose` in the environment
+- **WHEN** the service starts
+- **THEN** startup fails with a non-zero exit code and an error naming `LOG_LEVEL`
+
+### Requirement: Graceful shutdown
+On `SIGTERM` or `SIGINT`, the aggregator SHALL mark itself unready, stop accepting new connections, and allow in-flight requests to complete for up to a 10-second drain deadline before closing connections and exiting with code 0. If the drain deadline expires, remaining connections MUST be closed and the process MUST still exit cleanly.
+
+#### Scenario: In-flight request completes during shutdown
+- **GIVEN** an upstream search request is in progress
+- **WHEN** the process receives `SIGTERM`
+- **THEN** readiness reports 503 while draining
+- **AND** the in-flight request completes with its normal response if within the drain deadline
+- **AND** the process exits with code 0 after connections close
+
+#### Scenario: Shutdown stops accepting new connections
+- **GIVEN** the process receives `SIGTERM` and enters draining
+- **WHEN** a new client attempts to connect during the drain window
+- **THEN** the connection is not accepted for new request processing
+- **AND** the process exits after in-flight work finishes
+
+### Requirement: Stateless runtime and no persistent storage
+The aggregator SHALL keep no persistent state: it MUST NOT write configuration, secrets, metrics, caches, sessions, or grab state to disk or to any external store. Configuration and secrets are loaded once at startup; changes to mounted files take effect only after restart. Any replica sharing the same configuration and secrets MUST be able to serve any request, including grab links issued by another replica.
+
+#### Scenario: No files written during operation
+- **GIVEN** a running aggregator with read-only config and secrets mounts
+- **WHEN** searches, grabs, metrics scrapes, and health checks are performed
+- **THEN** the service operates successfully without writing any files
+- **AND** no cache, database, or session store is required
+
+#### Scenario: Config changes require restart
+- **GIVEN** a running aggregator loaded its configuration at startup
+- **WHEN** the mounted config file is edited without restarting
+- **THEN** the running process continues using its startup configuration until restarted
+
+### Requirement: Port binding and PORT override
+The server SHALL listen on `server.port` (default 8080). If the `PORT` environment variable is set, it MUST override `server.port` when it is a valid integer from 1 to 65535. An invalid `PORT` value MUST cause startup to fail with a non-zero exit code.
+
+#### Scenario: PORT overrides configured port
+- **GIVEN** `server.port` is 8080 and `PORT=9090`
+- **WHEN** the service starts
+- **THEN** it listens on port 9090 instead of 8080
+
+#### Scenario: Invalid PORT rejected
+- **GIVEN** `PORT=not-a-port`
+- **WHEN** the service starts
+- **THEN** startup fails with a non-zero exit code before listening
+
+### Requirement: Container runtime expectations
+The container image SHALL run as a non-root user, read configuration from `/config/config.yaml` and `/secrets/secrets.yaml` by default, honour the `PORT` environment variable, require only read-only mounts for configuration files, and write nothing to the container filesystem. The image MUST expose the HTTP port for orchestration health checks against `/healthz` and `/readyz`.
+
+#### Scenario: Container starts non-root with mounted config
+- **GIVEN** the container image is run as a non-root user with config and secrets mounted read-only at the default paths
+- **WHEN** the container starts
+- **THEN** the process runs as a non-root UID
+- **AND** `/healthz` and `/readyz` return HTTP 200
+- **AND** the service can serve `/api` searches and grabs without writing to the container filesystem
