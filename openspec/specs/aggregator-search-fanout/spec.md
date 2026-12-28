@@ -1,0 +1,188 @@
+# aggregator-search-fanout Specification
+
+## Purpose
+
+Defines how a single aggregator search is fanned out to multiple upstream Newznab indexers and how their responses are isolated, transformed, merged, deduplicated, ordered, and paginated into one result set.
+
+## Requirements
+
+### Requirement: Parallel fan-out to enabled indexers
+For every accepted search, the aggregator SHALL query all enabled indexers concurrently and SHALL NOT query disabled indexers. Each upstream request MUST use the indexer's configured base URL and `apiPath` (default `/api`) with the caller's search parameters mapped for that indexer.
+
+#### Scenario: All enabled indexers queried in parallel
+- **GIVEN** three enabled indexers `alpha`, `beta`, and `gamma` each taking 100 ms to respond
+- **WHEN** a client sends one search request
+- **THEN** all three indexers receive a query
+- **AND** the total search latency is well below the sequential sum of indexer latencies
+
+#### Scenario: Disabled indexer not queried
+- **GIVEN** indexer `delta` is configured with `enabled: false`
+- **WHEN** a search is performed
+- **THEN** no upstream request is sent to `delta`
+- **AND** results from enabled indexers are returned normally
+
+#### Scenario: Per-indexer API path honoured
+- **GIVEN** enabled indexer `alpha` has `apiPath: /custom/api`
+- **WHEN** a search is performed
+- **THEN** the upstream request path is `/custom/api`
+- **AND** the query parameters are appended to that path
+
+### Requirement: Widened upstream result window
+Each upstream indexer SHALL be queried with `offset=0` and with `limit` set to `min(offset + limit, aggregator.maxResults)`, where `offset` and `limit` are the effective values from the client request. When the effective offset is at or beyond `aggregator.maxResults`, no upstream indexers SHALL be queried and an empty result set MUST be returned.
+
+#### Scenario: Upstream limit widened for offset
+- **GIVEN** `aggregator.maxResults` is 1000
+- **WHEN** a client requests a search with `offset=20&limit=10`
+- **THEN** each enabled indexer is queried with `offset=0` and `limit=30`
+
+#### Scenario: Offset beyond maximum skips upstream calls
+- **GIVEN** `aggregator.maxResults` is 100
+- **WHEN** a client requests `offset=100&limit=10`
+- **THEN** no upstream indexer is queried
+- **AND** the response is a successful empty result set
+
+### Requirement: Per-indexer timeout enforcement
+Every upstream indexer request MUST be bounded by the indexer's `timeoutMs` when set, otherwise by `aggregator.searchTimeoutMs`. The timeout MUST remain armed until the upstream response body is fully consumed, covering headers and body read. An indexer that exceeds its timeout MUST be aborted and treated as a failed indexer for that search.
+
+#### Scenario: Slow indexer times out without blocking others
+- **GIVEN** indexer `slow` has `timeoutMs: 200` and indexer `fast` responds in 50 ms
+- **WHEN** a client performs a search
+- **THEN** the request to `slow` is aborted at its timeout
+- **AND** the search completes with results from `fast`
+- **AND** the response does not wait indefinitely for `slow`
+
+#### Scenario: Global timeout used when indexer timeout absent
+- **GIVEN** an enabled indexer has no `timeoutMs` and `aggregator.searchTimeoutMs` is 500
+- **WHEN** a search is performed
+- **THEN** that upstream request is aborted after 500 ms if it has not completed
+
+#### Scenario: Timeout remains armed while reading response body
+- **GIVEN** indexer `slowbody` sends response headers within its timeout but stalls before finishing the response body
+- **WHEN** the indexer timeout expires during body read
+- **THEN** the upstream fetch is aborted and `slowbody` is treated as a failed indexer
+
+### Requirement: Client disconnect cancels upstream searches
+When the inbound client request is aborted or the client disconnects (`request.signal` aborted), the aggregator MUST abort every in-flight upstream fetch for that search.
+
+#### Scenario: Client disconnect aborts upstream search fetches
+- **GIVEN** a client search is in flight to enabled indexers
+- **WHEN** the client disconnects and the inbound request signal aborts
+- **THEN** the upstream fetches are aborted
+
+### Requirement: Per-indexer failure isolation
+A timeout, network error, non-2xx HTTP response, or malformed/unparseable upstream XML from one indexer SHALL NOT fail the overall search response. Failed indexers MUST be omitted from merged results, logged without secrets, and reflected in metrics. If every enabled indexer fails, the aggregator MUST still return HTTP 200 with a valid empty Newznab RSS response.
+
+#### Scenario: One failing indexer is omitted
+- **GIVEN** indexer `broken` returns HTTP 503 and indexer `healthy` returns two valid items
+- **WHEN** a client performs a search
+- **THEN** the response is HTTP 200 containing the two items from `healthy`
+- **AND** no error is returned to the client on behalf of `broken`
+- **AND** the `broken` failure is recorded in logs and metrics
+
+#### Scenario: Malformed upstream XML is isolated
+- **GIVEN** indexer `garbled` returns an unparseable XML body and indexer `healthy` returns one valid item
+- **WHEN** a client performs a search
+- **THEN** the response is HTTP 200 containing only the item from `healthy`
+
+#### Scenario: All indexers failing yields empty success
+- **GIVEN** all enabled indexers time out or return errors
+- **WHEN** a client performs a search
+- **THEN** the response is HTTP 200 with valid Newznab RSS XML containing zero items
+
+### Requirement: Per-indexer category remap and strip
+An indexer with `catMode: strip` MUST NOT receive a `cat` parameter. Otherwise, when an indexer has `catMap`, each comma-separated code in the effective `cat` MUST be replaced by its mapped upstream code when a mapping exists and left unchanged when no mapping exists. `catMode: strip` takes precedence over `cat` and `catMap`; without `catMap` the effective `cat` passes through unchanged. The `catMap` remap behaviour is retained.
+
+#### Scenario: Category code remapped
+- **GIVEN** indexer `alpha` has `catMap` mapping `2000` to `2040` and indexer `beta` has no mapping
+- **WHEN** a client searches with `cat=2000,5000`
+- **THEN** `alpha` is queried with `cat=2040,5000`
+- **AND** `beta` is queried with `cat=2000,5000`
+
+#### Scenario: Category parameter stripped
+- **GIVEN** indexer `alpha` has `catMode: strip` and `catMap` mapping `2000` to `2040`
+- **WHEN** a client searches with `cat=2000`
+- **THEN** the upstream request to `alpha` does not contain a `cat` parameter
+
+### Requirement: Default category when client omits cat
+When the client omits `cat`, the effective `cat` for an indexer without `catMode: strip` MUST be the default movie/TV category list advertised by `t=caps`, not omitted passthrough.
+
+#### Scenario: Default movie and TV categories sent when client omits cat
+- **GIVEN** indexer `alpha` does not have `catMode: strip`
+- **WHEN** a client performs a search without a `cat` parameter
+- **THEN** the upstream request to `alpha` contains `cat` equal to the same default movie/TV category list advertised by `t=caps`
+
+#### Scenario: Strip mode omits default categories too
+- **GIVEN** indexer `alpha` has `catMode: strip`
+- **WHEN** a client performs a search without a `cat` parameter
+- **THEN** the upstream request to `alpha` does not contain a `cat` parameter
+
+### Requirement: Title normalization for deduplication
+Deduplication title normalization SHALL Unicode-lowercase the title, replace each run of non-alphanumeric characters with a single space, and trim leading and trailing whitespace. Titles that normalize to an empty string MUST NOT be used as a basis for deduplication.
+
+#### Scenario: Titles normalized for comparison
+- **GIVEN** titles `Movie.A.2024.1080p` and `movie a 2024 1080p`
+- **WHEN** the aggregator normalizes both titles
+- **THEN** both normalize to the same non-empty string
+- **AND** titles that normalize to an empty string do not cause unrelated items to be deduplicated
+
+### Requirement: Result merging and deduplication
+The aggregator SHALL merge all successfully parsed upstream items and remove duplicates. Items are duplicates when their non-empty normalized titles match and their sizes are both present and within ±1% of each other (or either size is missing), when upstream GUIDs match, or when normalized upstream URLs match. Duplicate resolution keeps the item from the indexer with the lowest `priority` value, then indexer name, then deterministic input order.
+
+#### Scenario: Same title deduplicated across indexers
+- **GIVEN** indexer `alpha` returns title `Movie.A.2024.1080p` without size metadata and indexer `beta` returns title `movie a 2024 1080p` without size metadata
+- **WHEN** the aggregator merges the results
+- **THEN** only one of those items appears in the response
+- **AND** the reason for deduplication is the normalized title match with a missing size
+
+#### Scenario: Same title with materially different sizes both kept
+- **GIVEN** indexer `alpha` returns title `Movie.2024.1080p` with size 1.0 GB and indexer `beta` returns title `Movie.2024.1080p` with size 4.4 GB
+- **WHEN** the aggregator merges the results
+- **THEN** both items appear in the response
+- **AND** neither item is removed as a duplicate
+
+#### Scenario: Same title with sizes within one percent deduplicated
+- **GIVEN** indexer `alpha` with priority 10 and indexer `beta` with priority 20 return items with the same normalized title and sizes 1.000 GB and 1.005 GB (within ±1%)
+- **WHEN** the aggregator merges the results
+- **THEN** only one item appears in the response
+- **AND** the retained item is from `alpha` due to duplicate-resolution priority
+
+#### Scenario: Matching GUID or URL deduplicated
+- **GIVEN** two indexers return items with different titles but the same upstream GUID
+- **WHEN** the aggregator merges the results
+- **THEN** only one item with that GUID appears
+- **AND** items sharing the same normalized upstream URL are likewise deduplicated
+
+#### Scenario: Higher-priority indexer wins duplicate
+- **GIVEN** indexer `alpha` has priority 10 and indexer `beta` has priority 20 and both return the same title
+- **WHEN** the aggregator deduplicates the items
+- **THEN** the retained item has `sourceIndexerName` equal to `alpha`
+
+### Requirement: Deterministic result ordering
+The merged deduplicated result set SHALL be ordered deterministically by `pubDate` descending, with items whose `pubDate` is missing or unparseable placed after all valid dates. Items with identical valid `pubDate` values MUST be broken by indexer `priority` ascending, then indexer name ascending, then upstream GUID ascending; `priority` MUST NOT reorder items with different `pubDate` values.
+
+#### Scenario: Newer items ordered first
+- **GIVEN** merged items have valid pubDates in mixed order
+- **WHEN** the aggregator returns results
+- **THEN** items appear from newest pubDate to oldest pubDate
+- **AND** items without a valid pubDate appear last
+
+#### Scenario: Equal dates use deterministic tie-breakers
+- **GIVEN** two items from indexers with equal `pubDate`, priority 10 indexer `alpha`, priority 20 indexer `beta`, and equal priorities with names `aaa` and `bbb`
+- **WHEN** the aggregator sorts results
+- **THEN** lower priority value comes first and lexicographically smaller indexer name breaks remaining ties
+- **AND** repeated identical searches produce the same order
+
+### Requirement: Merged result pagination
+After merging, deduplicating, and sorting, the aggregator SHALL apply `offset` and effective `limit` to the merged set, returning slice `[offset, offset + limit)`. The response total MUST be the merged deduplicated count before slicing; it is a lower bound that can vary across pages. An offset beyond the merged set MUST yield zero items while preserving the offset.
+
+#### Scenario: Slice applied to merged set
+- **GIVEN** two indexers together yield four unique sorted results and one duplicate
+- **WHEN** a client requests `offset=1&limit=2`
+- **THEN** the response contains the second and third items of the sorted deduplicated set
+- **AND** the response total is 4 and offset is 1
+
+#### Scenario: Offset past merged results yields empty page
+- **GIVEN** the merged deduplicated set has two items
+- **WHEN** a client requests `offset=5&limit=10`
+- **THEN** the response contains zero items
+- **AND** the response reports offset 5 and total 2

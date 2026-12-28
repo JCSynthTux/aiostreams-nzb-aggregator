@@ -1,0 +1,150 @@
+# configuration-and-secrets Specification
+
+## Purpose
+
+Defines how the aggregator is configured from a non-secret configuration file and a separate secrets file, how defaults and overrides are resolved, how invalid configuration fails fast, and how secrets, proxies, and User-Agent settings are protected and applied.
+
+## Requirements
+
+### Requirement: Separate configuration and secrets files
+Non-secret settings SHALL be read from a YAML file at `CONFIG_PATH`, and secrets SHALL be read from a separate YAML file at `SECRETS_PATH`. When unset, `CONFIG_PATH` defaults to `./config.yaml` for local runs while the container image sets it to `/config/config.yaml`; `SECRETS_PATH` defaults to `/secrets/secrets.yaml`. Both files MUST be readable and valid; the service MUST NOT start without the secrets file.
+
+#### Scenario: Environment paths override defaults
+- **GIVEN** `CONFIG_PATH=/tmp/app/config.yaml` and `SECRETS_PATH=/tmp/app/secrets.yaml` with valid files
+- **WHEN** the service starts
+- **THEN** configuration is loaded from `/tmp/app/config.yaml`
+- **AND** secrets are loaded from `/tmp/app/secrets.yaml`
+
+#### Scenario: Missing secrets file aborts startup
+- **GIVEN** `SECRETS_PATH` points to a file that does not exist
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code before listening on any port
+- **AND** the error names the missing secrets path without exposing any secret values
+
+### Requirement: Server and aggregator configuration schema
+The config file SHALL support `server.port` (default 8080), optional `server.publicBaseUrl`, `server.name` (default `aiostreams-nzb-aggregator`), `aggregator.searchTimeoutMs` (default 10000), `aggregator.maxResults` (default 1000), `aggregator.grabLinkTtlHours` (default 24), `aggregator.upstreamUserAgent` (browser-like default), and optional `aggregator.proxyUrl`. Omitted optional settings MUST use their defaults, and invalid types or values MUST be rejected.
+
+#### Scenario: Defaults applied when omitted
+- **GIVEN** a minimal valid config containing only one indexer and no optional server or aggregator fields
+- **WHEN** the service starts
+- **THEN** `server.port` is 8080, `server.name` is `aiostreams-nzb-aggregator`
+- **AND** `searchTimeoutMs` is 10000, `maxResults` is 1000, and `grabLinkTtlHours` is 24
+- **AND** a browser-like `upstreamUserAgent` is configured
+
+#### Scenario: Invalid numeric configuration rejected
+- **GIVEN** a config with `server.port: 70000` or `aggregator.maxResults: 0`
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code and a validation error
+
+### Requirement: Per-indexer configuration schema
+The `indexers` list SHALL define each upstream with required non-empty unique `name` and http/https `url`, optional `apiPath` (default `/api`), `enabled` (default true), `timeoutMs` (falling back to `aggregator.searchTimeoutMs`), `userAgent`, `proxyUrl`, `priority` (default 100, lower wins), `catMode` (`passthrough` default or `strip`), and `catMap` mapping category codes to upstream codes.
+
+#### Scenario: Indexer defaults applied
+- **GIVEN** an indexer configured only with `name: alpha` and `url: https://alpha.example`
+- **WHEN** configuration is loaded
+- **THEN** `alpha` is enabled, uses `apiPath` `/api`, has priority 100, and uses global timeout, User-Agent, and proxy settings
+
+#### Scenario: Duplicate indexer names rejected
+- **GIVEN** a config with two indexers both named `alpha`
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code naming the duplicate indexer
+
+### Requirement: Secrets file schema and indexer key join
+The secrets file SHALL contain `auth.apiKeys` (a non-empty list of non-empty client keys), `grabSecret` (a string of at least 32 characters), and `indexers` entries with `name` and `apiKey`. Secret indexer entries MUST be joined to configured indexers by `name`. Every enabled indexer MUST resolve to a non-empty `apiKey`; disabled indexers MAY omit one. Unmatched secret entries SHALL be ignored without logging their values.
+
+#### Scenario: Indexer API keys joined by name
+- **GIVEN** config indexer `alpha` has no inline key and secrets contain `{name: alpha, apiKey: alpha-secret}`
+- **WHEN** configuration is loaded
+- **THEN** upstream requests for `alpha` use `alpha-secret`
+- **AND** `alpha-secret` is not written to config or logs
+
+#### Scenario: Disabled indexer may omit API key
+- **GIVEN** config indexer `beta` has `enabled: false` and no matching secrets entry
+- **WHEN** configuration is loaded
+- **THEN** startup succeeds
+- **AND** `beta` is never queried
+
+### Requirement: Fail-fast startup validation
+The service SHALL validate config and secrets at startup and MUST exit non-zero without binding a port if either file is unreadable, malformed YAML, fails schema validation, has an empty `auth.apiKeys` list or blank client key, has an enabled indexer without a non-empty joined API key, or contains invalid URLs, proxy URLs, port, timeout, result limit, or TTL values. The service MUST NOT start partially with invalid inputs.
+
+#### Scenario: Enabled indexer missing API key aborts startup
+- **GIVEN** config enables indexer `alpha` and the secrets file has no entry for `alpha`
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code
+- **AND** the error identifies `alpha` as missing an API key
+- **AND** no port is opened
+
+#### Scenario: Empty client API keys abort startup
+- **GIVEN** a secrets file with `auth.apiKeys: []`
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code
+- **AND** the service does not listen
+
+#### Scenario: Malformed YAML aborts startup
+- **GIVEN** a config file containing invalid YAML syntax
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code and a parse error
+
+### Requirement: Grab secret fail-fast validation
+The secrets file MUST provide a `grabSecret` of at least 32 characters. If `grabSecret` is missing, empty, or shorter than 32 characters, startup MUST fail with a non-zero exit code rather than generating an ephemeral secret. This ensures signed grab links remain valid across restarts and replicas and avoids silently weak signing material.
+
+#### Scenario: Missing grab secret aborts startup
+- **GIVEN** a secrets file with no `grabSecret` key
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code
+- **AND** no ephemeral secret is generated and no port is opened
+
+#### Scenario: Short grab secret aborts startup
+- **GIVEN** a secrets file with `grabSecret` shorter than 32 characters
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code
+- **AND** the error does not print the secret value
+
+### Requirement: Secrets never logged or exposed
+The aggregator MUST NOT write any secret value to logs, error messages, metrics labels, HTTP responses, or health endpoints. This includes `auth.apiKeys`, `grabSecret`, upstream indexer `apiKey` values, and proxy URL credentials. Validation and runtime errors MAY name the affected field or indexer but MUST NOT include the secret.
+
+#### Scenario: Startup validation error omits secret values
+- **GIVEN** a secrets file where `grabSecret` is short and at least one valid client key and upstream key exist
+- **WHEN** startup fails validation
+- **THEN** the emitted error output mentions the `grabSecret` problem
+- **AND** the output contains none of the client keys, upstream keys, or grab secret
+
+#### Scenario: Metrics and health endpoints expose no secrets
+- **GIVEN** a running service with configured secrets
+- **WHEN** a client requests `/metrics`, `/healthz`, or `/readyz`
+- **THEN** no response body contains any configured client key, upstream key, grab secret, or proxy credential
+
+### Requirement: Upstream HTTP proxy configuration
+The aggregator SHALL send upstream search and grab requests through `aggregator.proxyUrl` when configured. An indexer's own non-empty `proxyUrl` MUST override the global proxy for that indexer, and an empty indexer `proxyUrl` MUST force direct connections for that indexer. An absent global proxy and absent indexer override means direct connections. Proxy credentials embedded in URLs MUST be supported and never logged.
+
+#### Scenario: Global proxy applied to search and grab
+- **GIVEN** `aggregator.proxyUrl` is configured and no indexer overrides it
+- **WHEN** the aggregator performs an upstream search and an upstream grab
+- **THEN** both upstream requests are sent through the configured proxy
+- **AND** log output contains neither the proxy URL credentials nor the proxy URL itself
+
+#### Scenario: Per-indexer proxy override
+- **GIVEN** a global proxy is configured and indexer `alpha` has a different `proxyUrl`
+- **WHEN** a search fans out to `alpha` and `beta`
+- **THEN** the request to `alpha` uses `alpha`'s proxy
+- **AND** the request to `beta` uses the global proxy
+
+#### Scenario: Empty per-indexer proxy forces direct connection
+- **GIVEN** a global proxy is configured and indexer `alpha` has `proxyUrl: ""`
+- **WHEN** the aggregator queries `alpha`
+- **THEN** the upstream request to `alpha` is sent directly without a proxy
+
+### Requirement: Upstream User-Agent configuration and spoofing
+Upstream search and grab requests SHALL set a configurable User-Agent using `aggregator.upstreamUserAgent` (default a browser-like desktop User-Agent) with per-indexer `userAgent` overrides. The aggregator MUST NOT forward the inbound client's User-Agent to any upstream indexer.
+
+#### Scenario: Default spoofed User-Agent sent upstream
+- **GIVEN** `aggregator.upstreamUserAgent` is configured and an indexer has no override
+- **WHEN** the aggregator queries that indexer
+- **THEN** the upstream request's User-Agent equals the configured value
+- **AND** the inbound client's User-Agent is not forwarded
+
+#### Scenario: Per-indexer User-Agent override
+- **GIVEN** indexer `alpha` has `userAgent: IndexerAgent/1.0` while the global UA is `GlobalAgent/1.0`
+- **WHEN** the aggregator searches `alpha` and `beta`
+- **THEN** the request to `alpha` uses `IndexerAgent/1.0`
+- **AND** the request to `beta` uses `GlobalAgent/1.0`
