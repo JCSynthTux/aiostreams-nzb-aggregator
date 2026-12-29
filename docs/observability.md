@@ -1,0 +1,158 @@
+# Observability
+
+The aggregator exposes unauthenticated Prometheus metrics at `/metrics` and writes structured JSON log lines to stdout.
+
+## Metrics reference
+
+`GET /metrics` returns Prometheus text exposition format 0.0.4 (`text/plain; version=0.0.4; charset=utf-8`), HTTP 200, no authentication. Metrics are process-local and reset on restart; scrape every replica and aggregate in Prometheus. Label values are low-cardinality: only configured indexer names plus fixed enums — never API keys, queries, titles, GUIDs, client IPs, User-Agents, or upstream URLs.
+
+| Metric                                        | Type      | Labels              | Meaning                                                                                                                                                                                                                        |
+| --------------------------------------------- | --------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `aggregator_searches_total`                   | counter   | none                | Accepted client searches (`t=movie`, `t=tvsearch`, `t=search`). Exposed at 0 on a fresh process.                                                                                                                               |
+| `aggregator_search_duration_seconds`          | histogram | none                | Total client search duration (all indexers, merge/dedup/sort/paginate), seconds.                                                                                                                                               |
+| `aggregator_search_results_total`             | counter   | `indexer`           | Parsed upstream items returned per indexer, counted before deduplication and mapping drops. Series appear once that indexer returns a parseable response.                                                                      |
+| `aggregator_indexer_requests_total`           | counter   | `indexer`, `status` | Upstream HTTP fetches per outcome; `status` is one of `success`, `error`, `timeout`. Covers searches and grabs (each redirect hop is a fetch). A caller disconnect counts as `error` without an `errors_total` entry.          |
+| `aggregator_indexer_request_duration_seconds` | histogram | `indexer`           | Upstream request duration in seconds (headers + body read).                                                                                                                                                                    |
+| `aggregator_indexer_errors_total`             | counter   | `indexer`, `reason` | Upstream and mapping failures; `reason` is one of `timeout`, `network`, `http_status`, `invalid_response`. See below.                                                                                                          |
+| `aggregator_active_upstream_requests`         | gauge     | `indexer`           | In-flight upstream requests per indexer.                                                                                                                                                                                       |
+| `aggregator_grabs_total`                      | counter   | `indexer`           | Successful NZB grabs per indexer (upstream returned a successful response body). **Use this to see which indexer supplies the most NZBs**, e.g. `sum by (indexer) (aggregator_grabs_total)`. Failed grabs do not increment it. |
+| `aggregator_grab_duration_seconds`            | histogram | `indexer`           | Grab upstream fetch-to-stream-start duration in seconds.                                                                                                                                                                       |
+
+All histograms use the default buckets `0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30` seconds (plus `+Inf`).
+
+### `aggregator_indexer_errors_total{reason}` semantics
+
+| `reason`           | Incremented when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`          | An upstream search or grab request (or its body read) exceeded the indexer's `timeoutMs` / `aggregator.searchTimeoutMs` and was aborted.                                                                                                                                                                                                                                                                                                                                                                                   |
+| `network`          | The upstream fetch failed at the network layer (DNS, connect, TLS, connection reset, stream error before/without timeout), or an unexpected non-upstream exception escaped during search handling.                                                                                                                                                                                                                                                                                                                         |
+| `http_status`      | The upstream returned a non-2xx HTTP status (other than redirects, which are handled separately).                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `invalid_response` | The upstream response was unusable or rejected: empty body, non-RSS/HTML body, malformed XML, missing/invalid RSS channel or item, Newznab `<error>` document (including codes 100/102 auth/quota errors), response body over 32 MiB, parser failure, rejected/unsafe redirect (non-HTTP(S), untrusted origin, missing `Location`, more than 3 redirects), or a mapping drop other than an untrusted enclosure host (missing/malformed enclosure, non-HTTP(S) enclosure scheme, signing failure, signed URL > 2048 chars). |
+
+Not counted as errors: valid RSS with zero items (success, zero results), and items dropped only because their enclosure host is not the indexer origin or in `grabHosts` (logged as `droppedItems` warnings instead).
+
+## Logging
+
+Logs are one JSON object per line on stdout. Every line has `ts` (ISO-8601 UTC), `level`, `msg`, plus event-specific fields.
+
+### Request log lines
+
+Every HTTP request emits one `msg: "request"` line:
+
+```json
+{
+  "ts": "2026-01-01T00:00:00.000Z",
+  "level": "info",
+  "msg": "request",
+  "method": "GET",
+  "path": "/api?t=movie&limit=100&offset=0",
+  "status": 200,
+  "duration_ms": 412
+}
+```
+
+- **Path redaction allow-list**: only `t`, `limit`, and `offset` query parameters are kept. Every other parameter — including `apikey`, `guid`, `q`, `cat`, `imdbid` — is dropped entirely. Headers (including `X-Api-Key`) are never logged.
+- Request log level: `/api` requests log at `info`; `/healthz`, `/readyz`, and `/metrics` requests log at `debug` (so `info` logs stay quiet with health probes and scrapes).
+
+### Lifecycle and error lines
+
+| `msg`                                                                            | Level | Notable fields                                                                                   |
+| -------------------------------------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------------ |
+| `server listening`                                                               | info  | `port`, `hostname`                                                                               |
+| `shutdown started`                                                               | info  | `drainTimeoutMs` (10000)                                                                         |
+| `shutdown complete`                                                              | info  | —                                                                                                |
+| `startup failed`                                                                 | error | `error` (message; never contains secret values)                                                  |
+| `request failed` / `search request failed` / `grab request failed`               | error | `error` (error name)                                                                             |
+| `request rejected: invalid or missing Host header`                               | warn  | —                                                                                                |
+| `server.publicBaseUrl is unset; enclosure URLs will use the request Host header` | warn  | `field: "server.publicBaseUrl"`                                                                  |
+| `grab token rejected`                                                            | warn  | `reason` (`malformed`, `signature`, `expired`, `invalid_payload`, `scheme`, `indexer`, `origin`) |
+
+### Upstream warn events
+
+Upstream indexer failures log without URLs, query strings, or credentials. A sanitized `detail` (max 120 chars; secrets redacted, URL query strings stripped, credential-like params and tokens redacted, control characters removed) carries a short diagnostic.
+
+| `msg`                                                                                          | Fields                                                                                                                                                                                                                                                                                                               |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `upstream rejected request`                                                                    | `indexer`, `reason: "invalid_response"`, `status`, `contentType`, `bodyBytes`, `elapsedMs`, `detail`, `upstreamCode`, `upstreamDescription`. Emitted when the upstream returns a Newznab `<error>` document with code 100, 101, 102, 403, 429, 500, or 501 (bad key, insufficient privileges, quota, server errors). |
+| `upstream search response invalid`                                                             | Same fields (with `upstreamCode`/`upstreamDescription` when it was a Newznab `<error>` document) for any other `invalid_response` parse failure.                                                                                                                                                                     |
+| `upstream search response too large`                                                           | `indexer`, `reason: "invalid_response"`, `status`, `contentType`, `bodyBytes`, `elapsedMs`, `detail`.                                                                                                                                                                                                                |
+| `upstream search failed`                                                                       | `indexer`, `reason` (`timeout`, `network`, `http_status`, `invalid_response`), `status`, `contentType`, `bodyBytes`, `elapsedMs`, `detail`.                                                                                                                                                                          |
+| `upstream search items dropped` (host)                                                         | `indexer`, `droppedItems`, `firstEnclosureHost` (first dropped hostname or null). No `reason`, no error metric. Fix with `grabHosts`.                                                                                                                                                                                |
+| `upstream search items dropped` (other)                                                        | `indexer`, `reason: "invalid_response"`, `dropped`.                                                                                                                                                                                                                                                                  |
+| `upstream query build failed`                                                                  | `indexer`, `reason: "invalid_response"`.                                                                                                                                                                                                                                                                             |
+| `upstream request failed` / `upstream response body failed` / `upstream response body aborted` | `indexer`, `reason` (plus `status`, `contentType`, `elapsedMs` on HTTP failures).                                                                                                                                                                                                                                    |
+| `grab failed`                                                                                  | `indexer`, `reason`, `status`, `contentType`, `bodyBytes`, `elapsedMs`, `detail`.                                                                                                                                                                                                                                    |
+
+### Log levels
+
+Configured by `logging.level` (default `info`) and overridden by a non-empty `LOG_LEVEL`.
+
+| Level   | Shows                                                                                                                                                 |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `debug` | Everything, including `/healthz`, `/readyz`, `/metrics` request log lines (the only debug-level events currently emitted).                            |
+| `info`  | Startup, shutdown, `/api` request log lines, and warnings/errors.                                                                                     |
+| `warn`  | Warnings and errors only: upstream failures, dropped items, rejected/failed grabs, unset `publicBaseUrl`, server errors. No per-request `/api` lines. |
+| `error` | Errors only: `startup failed`, `request failed`/`search request failed`/`grab request failed`, shutdown/server stop errors.                           |
+
+## Example PromQL alerts
+
+All series are per-process; wrap in `sum`/`sum by` so replicas aggregate cleanly. Series for an indexer appear after its first observation — use `or vector(0)` where absence should not look healthy.
+
+**High per-indexer error ratio**
+
+```promql
+sum by (indexer) (rate(aggregator_indexer_errors_total[5m]))
+/
+clamp_min(sum by (indexer) (rate(aggregator_indexer_requests_total[5m])), 0.0001)
+> 0.2
+```
+
+**Indexer timing out (`timeout` rejected request share)**
+
+```promql
+sum by (indexer) (rate(aggregator_indexer_errors_total{reason="timeout"}[5m])) > 0
+and
+sum by (indexer) (rate(aggregator_indexer_requests_total[5m])) > 0
+```
+
+**Searches succeeding with zero upstream results** (e.g. broken keys, HTML error pages, host rejects)
+
+```promql
+sum(increase(aggregator_searches_total[15m])) > 0
+and on()
+(sum(increase(aggregator_search_results_total[15m])) or vector(0)) == 0
+```
+
+**High search latency (p95 > 5s)**
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(aggregator_search_duration_seconds_bucket[5m]))
+) > 5
+```
+
+**Per-indexer request latency (p95 > 8s)**
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket[5m]))
+) > 8
+```
+
+**Stuck in-flight upstream requests**
+
+```promql
+aggregator_active_upstream_requests > 20
+```
+
+**Host-rejected drops** have no metric; alert from logs with a log pipeline query such as `msg="upstream search items dropped" AND droppedItems:*` (fields `indexer`, `droppedItems`, `firstEnclosureHost`) and fix with `grabHosts` (see [`troubleshooting.md`](troubleshooting.md#items-dropped-host-rejected)).
+
+**Grab share by indexer** (not an alert; capacity/cost insight):
+
+```promql
+sum by (indexer) (increase(aggregator_grabs_total[24h]))
+```
+
+`aggregator_indexer_errors_total` does not distinguish search from grab failures, and `aggregator_grabs_total` counts only successes; use `grab failed` warn log lines to investigate failing grabs per indexer.

@@ -2,7 +2,18 @@
 
 The aggregator is stateless: it writes nothing to disk, keeps no cache or database, and any replica sharing the same config and secrets can serve any request (including grab links issued by another replica).
 
-## Docker
+## Container image
+
+Published images are built on every release (linux/amd64 and linux/arm64):
+
+```text
+ghcr.io/jcsynthtux/aiostreams-nzb-aggregator:<X.Y.Z>       # exact release
+ghcr.io/jcsynthtux/aiostreams-nzb-aggregator:<X.Y.Z>-<sha> # exact release + short commit
+ghcr.io/jcsynthtux/aiostreams-nzb-aggregator:<major>       # floating major (stable releases only)
+ghcr.io/jcsynthtux/aiostreams-nzb-aggregator:latest        # newest stable release
+```
+
+Pre-release tags (`vX.Y.Z-rc.1`) publish only `<version>` and `<version>-<sha>`; `latest` and the major tag are not moved. See [`releasing.md`](releasing.md).
 
 The image runs `bun run src/index.ts` as the non-root `bun` user (UID/GID 1000 in `oven/bun` images), exposes port 8080, and sets these container defaults (overridable via environment):
 
@@ -10,10 +21,18 @@ The image runs `bun run src/index.ts` as the non-root `bun` user (UID/GID 1000 i
 - `SECRETS_PATH=/secrets/secrets.yaml`
 - `PORT=8080`
 
-Build:
+## Docker
+
+Build locally:
 
 ```sh
 docker build -t aiostreams-nzb-aggregator .
+```
+
+Or pull the published image:
+
+```sh
+docker pull ghcr.io/jcsynthtux/aiostreams-nzb-aggregator:latest
 ```
 
 Run with read-only mounts and a read-only root filesystem:
@@ -28,7 +47,7 @@ docker run --rm \
   -e LOG_LEVEL=info \
   -v "$PWD/config.yaml:/config/config.yaml:ro" \
   -v "$PWD/secrets.yaml:/secrets/secrets.yaml:ro" \
-  aiostreams-nzb-aggregator
+  ghcr.io/jcsynthtux/aiostreams-nzb-aggregator:latest
 ```
 
 Notes:
@@ -52,7 +71,7 @@ Example manifests live in [`deploy/kubernetes/`](../deploy/kubernetes/):
 | `secret.yaml`        | Example `secrets.yaml` using `stringData` placeholders. **Do not commit real secrets** — apply your own copy or manage it with a secret manager.                                |
 | `networkpolicy.yaml` | Optional ingress restriction (see below).                                                                                                                                       |
 
-Apply the example manifests (after replacing placeholders):
+Apply the example manifests (after replacing placeholders and the image reference):
 
 ```sh
 kubectl apply -f deploy/kubernetes/configmap.yaml
@@ -64,16 +83,18 @@ kubectl apply -f deploy/kubernetes/networkpolicy.yaml
 
 Manifest details:
 
-- Security context: `runAsNonRoot: true`, `runAsUser: 1000`, `runAsGroup: 1000`, `fsGroup: 1000` (matching the `bun` user in `oven/bun` images), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, capabilities dropped (`ALL`).
-- ConfigMap and Secret are mounted read-only at `/config` (`config.yaml`) and `/secrets` (`secrets.yaml`).
+- Security context: `runAsNonRoot: true`, `runAsUser: 1000`, `runAsGroup: 1000`, `fsGroup: 1000` (matching the `bun` user in `oven/bun` images), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, capabilities dropped (`ALL`), `seccompProfile: RuntimeDefault`.
+- `automountServiceAccountToken: false` — the pod never talks to the Kubernetes API.
+- ConfigMap and Secret are mounted read-only at `/config` (`config.yaml`) and `/secrets` (`secrets.yaml`); the Secret volume uses `defaultMode: 0400`.
 - `PORT=8080` is set explicitly; the container port is named `http`.
 - Probes use `GET /healthz` and `GET /readyz` on port 8080. Neither requires authentication.
-- `terminationGracePeriodSeconds` allows the graceful shutdown drain (the process waits up to 10 seconds for in-flight requests; `/readyz` returns 503 while draining).
+- `terminationGracePeriodSeconds: 15` allows the graceful shutdown drain: on `SIGTERM`/`SIGINT` the process marks itself unready (`/readyz` returns 503), stops accepting new connections, waits up to 10 seconds for in-flight requests (including streamed grabs) to finish, then exits 0.
 
 ### Health probes
 
-- `GET /healthz` — liveness. Returns HTTP 200 while the process is alive.
+- `GET /healthz` — liveness. Returns HTTP 200 while the process is alive (even while draining).
 - `GET /readyz` — readiness. Returns HTTP 200 only after config and secrets loaded and the server is accepting requests; returns HTTP 503 while draining during shutdown.
+- Requests during draining to any other path return 503.
 
 Neither endpoint requires an API key or exposes secrets.
 
@@ -89,7 +110,7 @@ scrape_configs:
       - targets: ["aiostreams-nzb-aggregator.default.svc:8080"]
 ```
 
-Because metrics share port 8080 with the Newznab API, a Kubernetes `NetworkPolicy` cannot filter by URL path. The example `networkpolicy.yaml` restricts ingress on port 8080 to the ingress controller and monitoring namespaces so other pods cannot reach `/metrics` (or the API). If you need path-level restriction for `/metrics`, put a reverse proxy in front of the Service or scrape over a separate network path. Metrics are per-process; scrape all replicas.
+Because metrics share port 8080 with the Newznab API, a Kubernetes `NetworkPolicy` cannot filter by URL path. The example `networkpolicy.yaml` restricts ingress on port 8080 to the ingress controller (`ingress-nginx` namespace) and monitoring namespaces so other pods cannot reach `/metrics` (or the API). Adjust the namespace labels to your cluster. If you need path-level restriction for `/metrics`, put a reverse proxy in front of the Service or scrape over a separate network path. Metrics are per-process; scrape all replicas and aggregate in Prometheus (see [`observability.md`](observability.md)).
 
 ### Scaling replicas
 
@@ -99,9 +120,19 @@ Run as many replicas as needed behind the Service. Requirements:
 - No sticky sessions, shared storage, or database are required.
 - Metrics are per-process and reset on restart; aggregate across replicas in Prometheus.
 
-### Proxy considerations
+### Proxy egress
 
-If upstream indexers see traffic from your cluster, all replicas should use the same egress IP (for example, a single NAT gateway or egress proxy configured via `aggregator.proxyUrl` or per-indexer `proxyUrl`). Indexer allow-lists, rate limits, and accounting are tied to the source IP, so replica-count changes or multiple egress paths can cause unexpected behavior. When using an authenticated proxy, keep credentials in the config (or a mounted secret) and never in logs — the aggregator redacts proxy URLs. You can restrict egress at the network layer to only the proxy and upstream indexer hosts.
+If upstream indexers see traffic from your cluster, all replicas should use the same exit IP (for example, a single NAT gateway or egress proxy configured via `aggregator.proxyUrl` or per-indexer `proxyUrl`). Indexer allow-lists, rate limits, and accounting are tied to the source IP, and searches **and** NZB grabs both go through the configured `proxyUrl` — so a shared exit IP must be used consistently for both paths and must not be rate-limited by other tenants (indexers can return `IP slot limit exceeded` when many users share one exit IP). When using an authenticated proxy, keep credentials in the config (or a mounted secret) and never in logs — the aggregator redacts proxy URLs. You can restrict egress at the network layer to only the proxy and upstream indexer hosts.
+
+### Flux and GitOps
+
+In a Flux-managed cluster the Deployment is typically owned by Git rather than by `kubectl apply`. Keep these in mind:
+
+- **Bump the image tag in Git.** Change the image reference in the Kustomization/Helm values (prefer the immutable `<X.Y.Z>` tag or `<X.Y.Z>-<sha>` over `latest`), commit, and let Flux reconcile. The Deployment already sets `imagePullPolicy: IfNotPresent`; a fixed tag is best for reproducibility.
+- **Optional image automation.** If you use Flux image automation, add an `ImageRepository` for `ghcr.io/jcsynthtux/aiostreams-nzb-aggregator`, an `ImagePolicy` selecting the tag semver (or a regex pinning the major), and an `ImageUpdateAutomation` that writes the new tag back to the manifest. Keep pre-release tags out of the policy unless intended.
+- **ConfigMap from Git.** Keep the non-secret `config.yaml` in the GitOps repo (plain ConfigMap or Kustomize `configMapGenerator`) rather than in a live `kubectl` edit. Changing it requires a pod restart to take effect — the Deployment does not hot-reload; trigger a rollout (e.g. change a pod annotation/hash) if the ConfigMap changes without changing the pod template.
+- **Secret from a secret manager.** Do not commit real `secrets.yaml`. Use SOPS-encrypted manifests, External Secrets Operator, or Sealed Secrets to materialize the `aiostreams-nzb-aggregator-secrets` Secret with a `secrets.yaml` key. Same recommendation applies to `grabSecret` and client keys; every replica stops working for outstanding grab links if the secret changes, so roll it out atomically.
+- **Namespace/host consistency.** Ensure the `Service` name/namespace and `server.publicBaseUrl` match the address AIOStreams and its proxy exclusions use (see [`aiostreams.md`](aiostreams.md#proxy-interaction-important)).
 
 ## Security notes
 

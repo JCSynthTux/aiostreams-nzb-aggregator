@@ -2,7 +2,7 @@
 
 A stateless Newznab-compatible aggregator for [AIOStreams](https://github.com/Viren070/AIOStreams) written in TypeScript on Bun: point AIOStreams at one custom Newznab indexer, and the aggregator fans searches out in parallel to your configured upstream Newznab indexers, merges and deduplicates results, proxies NZB downloads through signed expiring links, and centralizes upstream API keys, HTTP proxying, User-Agent spoofing, and Prometheus metrics.
 
-**Status: pre-release.**
+**Status: pre-release.** Not affiliated with AIOStreams or any indexer.
 
 ## Features
 
@@ -10,11 +10,33 @@ A stateless Newznab-compatible aggregator for [AIOStreams](https://github.com/Vi
 - Parallel fan-out to enabled upstream indexers with per-indexer timeouts and failure isolation (one failing indexer never fails the search).
 - Deduplication (normalized title + size, GUID, and URL) and deterministic ordering by `pubDate`, with `limit`/`offset` pagination over the merged set.
 - Per-indexer category handling: default movie/TV categories when the client omits `cat`, `catMap` remapping, or `catMode: strip`.
-- Stateless HMAC-signed grab links for NZB downloads, with origin/redirect containment so upstream keys never leak.
+- Stateless HMAC-signed, expiring grab links for NZB downloads, with origin/redirect containment (`grabHosts`) so upstream keys never leak.
 - Separate config and secrets YAML files with fail-fast startup validation and secret redaction in logs.
-- Optional HTTP proxy and browser-like User-Agent per aggregator or per indexer; inbound client User-Agent is never forwarded.
+- Optional HTTP proxy, browser-like User-Agent, and upstream result cap per aggregator or per indexer; inbound client User-Agent is never forwarded.
 - Prometheus metrics at `/metrics`, `/healthz` and `/readyz` probes, structured JSON logs, graceful shutdown.
-- Non-root, read-only container image; stateless Docker and Kubernetes deployment.
+- Non-root, read-only container image; stateless Docker and Kubernetes/Flux deployment.
+- Automatic semantic-versioned releases and generated changelog from Conventional Commits.
+
+## Architecture
+
+The aggregator is a single stateless HTTP process. It holds no cache or database and writes nothing to disk; two YAML files (config and secrets) are read once at startup. Searches fan out concurrently to the enabled indexers, each called with its own API key, proxy, User-Agent, timeout, category mapping and result cap. Results are validated, attributed to their source indexer, merged, deduplicated, sorted and paginated. Every enclosure URL returned to the client points back at the aggregator's own `/api?t=get` with a signed, expiring `guid` token; on grab, the aggregator re-validates the token and target, then streams the NZB from the source indexer.
+
+```text
+                         search path
+AIOStreams ──GET /api?t=movie&q=...&apikey=<client key>──▶ aggregator
+                                                            ├─▶ indexer A  ...&apikey=<A key>
+                                                            ├─▶ indexer B  ...&apikey=<B key>
+                                                            └─▶ indexer C  ...&apikey=<C key>
+           ◀── RSS items; enclosure =
+               <publicBaseUrl>/api?t=get&guid=<signed token>&apikey=<client key>
+
+                         grab path
+AIOStreams ──GET enclosure URL (t=get)──────────────────▶ aggregator
+                                                            │ verify HMAC, expiry, indexer, trusted origin
+                                                            ▼
+                                                          indexer that supplied the item
+           ◀── application/x-nzb stream (NZB bytes)
+```
 
 ## Quick start
 
@@ -48,35 +70,133 @@ docker run --rm -p 8080:8080 --read-only \
   aiostreams-nzb-aggregator
 ```
 
-The image runs as the non-root `bun` user, defaults to `CONFIG_PATH=/config/config.yaml`, `SECRETS_PATH=/secrets/secrets.yaml`, and `PORT=8080`, and writes nothing to disk. See [`docs/deployment.md`](docs/deployment.md) for Docker and Kubernetes details, including example manifests under [`deploy/kubernetes/`](deploy/kubernetes/).
+Published images are on GHCR: `ghcr.io/jcsynthtux/aiostreams-nzb-aggregator:<X.Y.Z>`, plus floating `latest` and major tags (see [`docs/deployment.md`](docs/deployment.md)).
 
-## Documentation
+The image runs as the non-root `bun` user (UID 1000), defaults to `CONFIG_PATH=/config/config.yaml`, `SECRETS_PATH=/secrets/secrets.yaml`, and `PORT=8080`, and writes nothing to disk.
 
-- [`docs/configuration.md`](docs/configuration.md) — every config and secrets field, environment variables, precedence rules, fail-fast validation, dedup and category behaviour, and the full metrics list.
-- [`docs/aiostreams.md`](docs/aiostreams.md) — adding the aggregator as a custom Newznab indexer in AIOStreams, what AIOStreams sends, result attribution, and troubleshooting.
-- [`docs/deployment.md`](docs/deployment.md) — Docker, Kubernetes, probes, Prometheus scraping, scaling, and proxy considerations.
-- [`config.example.yaml`](config.example.yaml) and [`secrets.example.yaml`](secrets.example.yaml) — fully commented examples.
-- [`openspec/`](openspec/) — specifications and change proposals.
+### Kubernetes and Flux
+
+Example manifests live under [`deploy/kubernetes/`](deploy/kubernetes/) (Deployment, Service, ConfigMap, Secret, NetworkPolicy). In a GitOps setup, the Deployment is typically managed by Flux: bump the image tag in Git and let the controller reconcile it; see [`docs/deployment.md`](docs/deployment.md#flux-and-gitops).
+
+## Configuration
+
+Two files, both required at startup and validated fail-fast: config (non-secret) and secrets. Only `*.example.yaml` is tracked in Git; real `config.yaml` and `secrets.yaml` are git-ignored — never commit real secrets.
+
+```yaml
+# config.yaml (non-secret)
+server:
+  publicBaseUrl: https://nzb.example.com # external URL used in enclosure links
+aggregator:
+  maxResults: 1000
+  grabLinkTtlHours: 24
+indexers:
+  - name: miatrix
+    url: https://nzb.example.net
+    priority: 10
+    maxUpstreamLimit: 100
+```
+
+```yaml
+# secrets.yaml (never commit)
+auth:
+  apiKeys:
+    - "<client-key-given-to-AIOStreams>"
+grabSecret: "<openssl rand -base64 48>"
+indexers:
+  - name: miatrix
+    apiKey: "<upstream-indexer-api-key>"
+```
+
+Full reference: [`docs/configuration.md`](docs/configuration.md).
+
+## AIOStreams setup
+
+Add the aggregator as a **custom Newznab indexer/addon** in AIOStreams:
+
+- **URL**: `http://<host>:<port>/api` — the URL **must include `/api`** (for example `http://aiostreams-nzb-aggregator.default.svc.cluster.local:8080/api`).
+- **API key**: one of the client keys from `auth.apiKeys` in your `secrets.yaml`.
+
+If AIOStreams uses its own addon proxy (`ADDON_PROXY` / `ADDON_PROXY_CONFIG`), exclude the aggregator host from proxying — the aggregator already proxies upstream traffic itself. Details and the common `*.svc` vs `*.svc.cluster.local` pitfall: [`docs/aiostreams.md`](docs/aiostreams.md).
 
 ## Metrics summary
 
 `GET /metrics` is unauthenticated Prometheus text format (0.0.4). Metrics are process-local and reset on restart.
 
-- `aggregator_searches_total`, `aggregator_search_duration_seconds` — client searches and latency.
-- `aggregator_search_results_total{indexer}` — parsed upstream results per indexer before dedup.
-- `aggregator_indexer_requests_total{indexer,status}`, `aggregator_indexer_request_duration_seconds{indexer}` — upstream request count/latency (`status`: `success|error|timeout`).
-- `aggregator_indexer_errors_total{indexer,reason}` — upstream and mapping failures (`reason`: `timeout|network|http_status|invalid_response`).
-- `aggregator_active_upstream_requests{indexer}` — in-flight upstream requests.
-- `aggregator_grabs_total{indexer}`, `aggregator_grab_duration_seconds{indexer}` — successful NZB downloads per indexer; `aggregator_grabs_total` shows which indexer is used most for pulling NZBs.
+| Metric                                        | Type      | Labels              | Meaning                                                      |
+| --------------------------------------------- | --------- | ------------------- | ------------------------------------------------------------ |
+| `aggregator_searches_total`                   | counter   | —                   | Accepted client searches.                                    |
+| `aggregator_search_duration_seconds`          | histogram | —                   | Total client search duration.                                |
+| `aggregator_search_results_total`             | counter   | `indexer`           | Parsed upstream items per indexer before dedup.              |
+| `aggregator_indexer_requests_total`           | counter   | `indexer`, `status` | Upstream requests (`success\|error\|timeout`).               |
+| `aggregator_indexer_request_duration_seconds` | histogram | `indexer`           | Upstream request duration.                                   |
+| `aggregator_indexer_errors_total`             | counter   | `indexer`, `reason` | Errors (`timeout\|network\|http_status\|invalid_response`).  |
+| `aggregator_active_upstream_requests`         | gauge     | `indexer`           | In-flight upstream requests.                                 |
+| `aggregator_grabs_total`                      | counter   | `indexer`           | Successful NZB grabs — which indexer supplies the most NZBs. |
+| `aggregator_grab_duration_seconds`            | histogram | `indexer`           | Grab duration.                                               |
+
+Full metric and label semantics: [`docs/observability.md`](docs/observability.md).
+
+## Observability
+
+Logs are one JSON object per line on stdout. Set `logging.level` in config or override with `LOG_LEVEL=debug|info|warn|error` (env wins):
+
+```sh
+LOG_LEVEL=debug bun run start
+```
+
+```json
+{
+  "ts": "2026-01-01T00:00:00.000Z",
+  "level": "info",
+  "msg": "request",
+  "method": "GET",
+  "path": "/api?t=movie&limit=100&offset=0",
+  "status": 200,
+  "duration_ms": 412
+}
+```
+
+Request paths keep only `t`, `limit`, and `offset`; `apikey`, `guid`, `q` and headers are never logged. See [`docs/observability.md`](docs/observability.md) for log fields and PromQL alerts.
+
+## Releasing
+
+Releases are automatic on every push to `master`: Conventional Commits determine the next semver version (`feat` minor, `fix` patch, breaking major or minor while pre-1.0, anything else patch), the bot commits `chore(release): vX.Y.Z`, pushes the tag, and publishes the container image and GitHub Release. Never tag releases manually and never edit `CHANGELOG.md`. See [`docs/releasing.md`](docs/releasing.md).
+
+## Troubleshooting
+
+| Symptom                                          | Likely cause                                            | Details                                                                |
+| ------------------------------------------------ | ------------------------------------------------------- | ---------------------------------------------------------------------- |
+| 404 on `/?t=caps`                                | AIOStreams URL missing `/api`                           | [troubleshooting](docs/troubleshooting.md#404-on-tcaps)                |
+| `invalid_response` / `upstream rejected request` | Bad upstream key, quota, or HTML error page             | [troubleshooting](docs/troubleshooting.md#upstream-rejected-request)   |
+| `droppedItems` warnings, empty results           | Indexer serves NZBs from another host                   | [troubleshooting](docs/troubleshooting.md#items-dropped-host-rejected) |
+| AIOStreams `Proxy response (503)`                | AIOStreams' own proxy not excluding the aggregator host | [troubleshooting](docs/troubleshooting.md#aiostreams-proxy-503)        |
+| Grab link expired (code 900)                     | Older than `grabLinkTtlHours` or `grabSecret` changed   | [troubleshooting](docs/troubleshooting.md#grab-token-expired)          |
+| Exit 1 at startup                                | Fail-fast config/secrets validation                     | [troubleshooting](docs/troubleshooting.md#startup-exit-1)              |
+
+More: [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
 ## Security notes
 
-- Never commit real secrets. `secrets.example.yaml` contains placeholders only; real `config.yaml`/`secrets.yaml` files and the `/config/`, `/secrets/` directories are git-ignored, and only `*.example.yaml` files are tracked.
-- Serve the aggregator over TLS and set `server.publicBaseUrl`; client API keys appear in enclosure URLs.
+- Never commit real secrets. Real `config.yaml`/`secrets.yaml` files and the `/config/`, `/secrets/` directories are git-ignored; only `*.example.yaml` files are tracked.
+- Serve the aggregator over TLS and set `server.publicBaseUrl`; enclosure URLs embed the caller's client API key, so treat search responses and links as credentials.
+- Grab tokens are HMAC-signed, **not encrypted**: anyone can base64url-decode the payload (indexer name, upstream NZB URL without `apikey`/credentials, expiry), but cannot forge or alter it. The upstream API key is never inside the token and is injected only by the aggregator at fetch time.
+- Origin pinning: upstream enclosure URLs and redirects are only followed on the indexer's configured origin (or exact `grabHosts`). Hosts in `grabHosts` receive the indexer's API key on fetch.
 - `/metrics`, `/healthz`, and `/readyz` are unauthenticated. Restrict `/metrics` at the network layer if needed.
-- Upstream API keys and proxy credentials never appear in logs, metrics, responses, or grab tokens.
 - Rotating `grabSecret` invalidates all outstanding grab links; use the same secret across all replicas.
 - Run the container non-root with a read-only root filesystem and read-only config/secrets mounts.
+
+## Documentation
+
+- [`docs/README.md`](docs/README.md) — documentation index.
+- [`docs/configuration.md`](docs/configuration.md) — every config and secrets field, environment variables, precedence, fail-fast validation, categories, limits, `grabHosts`.
+- [`docs/aiostreams.md`](docs/aiostreams.md) — AIOStreams addon setup, proxy interaction, `publicBaseUrl` guidance.
+- [`docs/deployment.md`](docs/deployment.md) — Docker, Kubernetes, Flux/GitOps, probes, Prometheus, scaling, proxy egress.
+- [`docs/releasing.md`](docs/releasing.md) — automatic versioning, changelog rules, image tags, re-running a release.
+- [`docs/observability.md`](docs/observability.md) — metrics reference, log fields, PromQL alerts.
+- [`docs/troubleshooting.md`](docs/troubleshooting.md) — symptom, cause, fix tables from real incidents.
+- [`docs/api.md`](docs/api.md) — Newznab endpoints, parameters, error codes, grab token format.
+- [`config.example.yaml`](config.example.yaml) and [`secrets.example.yaml`](secrets.example.yaml) — fully commented examples.
+- [`openspec/`](openspec/) — specifications and change proposals.
 
 ## Development
 

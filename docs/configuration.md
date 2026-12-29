@@ -5,34 +5,36 @@ The aggregator reads two YAML files at startup:
 - **Config** (`CONFIG_PATH`, non-secret settings) — see [`config.example.yaml`](../config.example.yaml).
 - **Secrets** (`SECRETS_PATH`, client keys, grab secret, upstream API keys) — see [`secrets.example.yaml`](../secrets.example.yaml).
 
-Real `config.yaml`/`secrets.yaml` files and the `/config/`, `/secrets/` directories are git-ignored and only `*.example.yaml` files are tracked, but never commit real secrets.
+Both files are mandatory and loaded once at startup; **there is no hot reload** — edit the files and restart the process/container. Every replica must mount identical contents.
 
-Both files are mandatory and validated once at startup. Editing a mounted file has no effect until the process is restarted.
+Real `config.yaml`/`secrets.yaml` files and the `/config/`, `/secrets/` directories are git-ignored; only `*.example.yaml` files are tracked. Never commit real secrets.
+
+Unknown keys in either file are ignored (they do not fail validation), so typos in optional keys may pass silently — double-check field names.
 
 ## Environment variables
 
-| Variable       | Default                                                                        | Description                                                         |
-| -------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| `CONFIG_PATH`  | `./config.yaml` for local runs; the container image sets `/config/config.yaml` | Path to the config YAML file.                                       |
-| `SECRETS_PATH` | `/secrets/secrets.yaml`                                                        | Path to the secrets YAML file.                                      |
-| `PORT`         | `server.port` (8080)                                                           | Overrides `server.port`. Must be an integer from 1 to 65535.        |
-| `LOG_LEVEL`    | `logging.level` (`info`)                                                       | Overrides `logging.level`. One of `debug`, `info`, `warn`, `error`. |
+| Variable       | Default                                                             | Description                                                                                                                                     |
+| -------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CONFIG_PATH`  | `./config.yaml` (local); container image sets `/config/config.yaml` | Path to the config YAML file.                                                                                                                   |
+| `SECRETS_PATH` | `/secrets/secrets.yaml`                                             | Path to the secrets YAML file.                                                                                                                  |
+| `PORT`         | `server.port` (`8080`)                                              | Overrides `server.port`. Must be an integer from 1 to 65535. An empty or non-numeric value aborts startup.                                      |
+| `LOG_LEVEL`    | `logging.level` (`info`)                                            | Overrides `logging.level`. One of `debug`, `info`, `warn`, `error`. An empty value is treated as unset; any other invalid value aborts startup. |
 
-An empty `CONFIG_PATH`/`SECRETS_PATH`/`LOG_LEVEL` is treated as unset. An invalid `PORT`, `logging.level`, or `LOG_LEVEL` aborts startup.
+Precedence: `PORT` overrides `server.port`; non-empty `LOG_LEVEL` overrides `logging.level`. Empty `CONFIG_PATH`/`SECRETS_PATH` fall back to their defaults. No other environment variables are read (Bun itself may honour runtime variables such as `NO_PROXY` for outbound fetch behaviour).
 
 ## `logging`
 
-| Field   | Type                                | Default | Meaning                                                                                                  |
-| ------- | ----------------------------------- | ------- | -------------------------------------------------------------------------------------------------------- |
-| `level` | `debug`, `info`, `warn`, or `error` | `info`  | Minimum severity written to stdout as structured JSON. Overridden by `LOG_LEVEL` when set and non-empty. |
+| Field   | Type                                | Default | Meaning                                                                                             |
+| ------- | ----------------------------------- | ------- | --------------------------------------------------------------------------------------------------- |
+| `level` | `debug`, `info`, `warn`, or `error` | `info`  | Minimum severity written to stdout as structured JSON lines. Overridden by a non-empty `LOG_LEVEL`. |
 
 ## `server`
 
-| Field           | Type                                                                | Default                     | Meaning                                                                                                                        |
-| --------------- | ------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `port`          | integer 1–65535                                                     | `8080`                      | HTTP listen port. Overridden by `PORT`.                                                                                        |
-| `publicBaseUrl` | optional absolute `http`/`https` URL, no credentials/query/fragment | unset                       | Public origin used to build enclosure (grab) URLs. Trailing slashes are stripped. Strongly recommended behind reverse proxies. |
-| `name`          | non-empty string                                                    | `aiostreams-nzb-aggregator` | Server title in the `t=caps` document and RSS channel title.                                                                   |
+| Field           | Type                                                                | Default                     | Meaning                                                                                                                                    |
+| --------------- | ------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `port`          | integer 1–65535                                                     | `8080`                      | HTTP listen port (all interfaces). Overridden by `PORT`.                                                                                   |
+| `publicBaseUrl` | optional absolute `http`/`https` URL, no credentials/query/fragment | unset                       | Base URL used to build enclosure (grab) URLs. Trailing slashes are stripped. Strongly recommended behind reverse proxies or any TLS setup. |
+| `name`          | non-empty string                                                    | `aiostreams-nzb-aggregator` | Server title in the `t=caps` document and RSS channel title.                                                                               |
 
 ### `publicBaseUrl` behind reverse proxies
 
@@ -52,38 +54,138 @@ The proxy should still preserve the `Host` header.
 | ------------------- | --------------------------------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `searchTimeoutMs`   | positive integer                              | `10000`                          | Default per-indexer search timeout in milliseconds. Stays armed until the upstream response body is fully read.                                                                                                                                                         |
 | `maxResults`        | positive integer                              | `1000`                           | Maximum merged result window. Client `limit` is clamped so `offset + limit <= maxResults`; upstream requests use `limit = min(offset + limit, maxResults)` (further capped by per-indexer `maxUpstreamLimit`) and `offset = 0`. Advertised as `limits max` in `t=caps`. |
-| `grabLinkTtlHours`  | positive number                               | `24`                             | Lifetime of signed grab links in hours. Tokens are rejected at or after expiry.                                                                                                                                                                                         |
+| `grabLinkTtlHours`  | positive number (fractions allowed)           | `24`                             | Lifetime of signed grab links in hours. Tokens are rejected at or after expiry.                                                                                                                                                                                         |
 | `upstreamUserAgent` | non-empty string                              | desktop Chrome User-Agent string | User-Agent sent to upstream indexers. The inbound client's User-Agent is never forwarded.                                                                                                                                                                               |
 | `proxyUrl`          | optional absolute `http`/`https` URL, or `""` | unset                            | Global HTTP(S) proxy for upstream search and grab requests. Empty/absent means direct. URL credentials are supported and never logged.                                                                                                                                  |
 
 ### Proxy and User-Agent precedence
 
-Applied per indexer:
+Applied per indexer at startup:
 
-- **Proxy**: indexer `proxyUrl` if the key is present (an empty string forces a direct connection for that indexer), otherwise `aggregator.proxyUrl`, otherwise direct.
+- **Proxy**: indexer `proxyUrl` if the key is present (an empty string `""` forces a direct connection for that indexer, even when `aggregator.proxyUrl` is set), otherwise `aggregator.proxyUrl`, otherwise direct.
 - **User-Agent**: indexer `userAgent` if present, otherwise `aggregator.upstreamUserAgent`.
-- The inbound request's User-Agent is never forwarded upstream.
+- **Timeout**: indexer `timeoutMs` if present, otherwise `aggregator.searchTimeoutMs`.
+- **Upstream limit cap**: indexer `maxUpstreamLimit` if present, otherwise `aggregator.maxResults`.
+
+The inbound request's User-Agent is never forwarded upstream.
 
 ## `indexers[]`
 
 Each entry is one upstream Newznab indexer. Names must be unique and non-empty.
 
-| Field              | Type                                                       | Default                        | Meaning                                                                                                                               |
-| ------------------ | ---------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`             | non-empty string, unique                                   | required                       | Identifier used in logs, metrics labels, `sourceIndexerName`, grab tokens, and the secrets join.                                      |
-| `url`              | absolute `http`/`https` URL, no credentials/query/fragment | required                       | Upstream Newznab base URL. Only its origin is used; upstream enclosure URLs must share this origin or a host in `grabHosts`.          |
-| `apiPath`          | path starting with `/`, no `?`, `#`, or whitespace         | `/api`                         | Path appended to `url` for upstream queries.                                                                                          |
-| `enabled`          | boolean                                                    | `true`                         | If `false`, the indexer is never queried and does not need an API key.                                                                |
-| `timeoutMs`        | optional positive integer                                  | `aggregator.searchTimeoutMs`   | Per-indexer upstream timeout.                                                                                                         |
-| `userAgent`        | optional non-empty string                                  | `aggregator.upstreamUserAgent` | Per-indexer User-Agent override.                                                                                                      |
-| `proxyUrl`         | optional absolute `http`/`https` URL, or `""`              | inherit global                 | Per-indexer proxy override; `""` forces direct.                                                                                       |
-| `priority`         | integer                                                    | `100`                          | Lower wins. Selects the surviving item in deduplication and breaks exact-`pubDate` ties; does not reorder items with different dates. |
-| `catMode`          | `passthrough` or `strip`                                   | `passthrough`                  | `strip` omits `cat` entirely and takes precedence over `catMap`.                                                                      |
-| `catMap`           | mapping of non-empty string to non-empty string            | unset                          | Maps each effective `cat` code to an upstream code; unmapped codes pass through unchanged.                                            |
-| `grabHosts`        | list of bare hostnames (no scheme/port/path)               | `[]`                           | Extra exact hostnames trusted for enclosure URLs, grab tokens, and grab redirects in addition to `url`'s origin. Lowercased on load.  |
-| `maxUpstreamLimit` | optional positive integer                                  | `aggregator.maxResults`        | Caps the upstream `limit` sent to this indexer (useful when its caps advertise `limits max` below `aggregator.maxResults`).           |
+| Field              | Type                                                       | Default                        | Meaning                                                                                                                                           |
+| ------------------ | ---------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`             | non-empty string, unique                                   | required                       | Identifier used in logs, metrics labels, `sourceIndexerName`, grab tokens, and the secrets join.                                                  |
+| `url`              | absolute `http`/`https` URL, no credentials/query/fragment | required                       | Upstream Newznab base URL. Only its origin (scheme, host, port) is used; upstream enclosure URLs must share this origin or a host in `grabHosts`. |
+| `apiPath`          | path starting with `/`, no `?`, `#`, or whitespace         | `/api`                         | Path appended to `url` for upstream queries.                                                                                                      |
+| `enabled`          | boolean                                                    | `true`                         | If `false`, the indexer is never queried and does not need an API key.                                                                            |
+| `timeoutMs`        | optional positive integer                                  | `aggregator.searchTimeoutMs`   | Per-indexer upstream timeout (search and grab).                                                                                                   |
+| `userAgent`        | optional non-empty string                                  | `aggregator.upstreamUserAgent` | Per-indexer User-Agent override.                                                                                                                  |
+| `proxyUrl`         | optional absolute `http`/`https` URL, or `""`              | inherit global                 | Per-indexer proxy override; `""` forces direct.                                                                                                   |
+| `priority`         | integer                                                    | `100`                          | Lower wins. Selects the surviving item in deduplication and breaks exact-`pubDate` ties; does not reorder items with different dates.             |
+| `catMode`          | `passthrough` or `strip`                                   | `passthrough`                  | `strip` omits `cat` entirely and takes precedence over `catMap`.                                                                                  |
+| `catMap`           | mapping of non-empty string to non-empty string            | unset                          | Maps each effective `cat` code to an upstream code; unmapped codes pass through unchanged.                                                        |
+| `grabHosts`        | list of bare hostnames (no scheme/port/path)               | `[]`                           | Extra exact hostnames trusted for enclosure URLs, grab tokens, and grab redirects in addition to `url`'s origin. Lowercased on load.              |
+| `maxUpstreamLimit` | optional positive integer                                  | `aggregator.maxResults`        | Caps the upstream `limit` sent to this indexer (set to the indexer's advertised `limits max`, e.g. `100`).                                        |
 
-## Secrets file
+## Example `config.yaml`
+
+Annotated example modelled on a three-indexer setup (Miatrix, AltHub, NinjaCentral) with placeholder hosts. Replace hosts with your indexers' real Newznab base URLs; do not include `/api` in `url` (it is `apiPath`).
+
+```yaml
+server:
+  # HTTP listen port; overridden by the PORT env var.
+  port: 8080
+  # External URL clients use to reach the aggregator. Enclosure/grab links
+  # are built from this value plus /api?t=get...
+  publicBaseUrl: https://nzb.example.com
+  # Title shown in t=caps and the RSS channel.
+  name: aiostreams-nzb-aggregator
+
+aggregator:
+  # Default per-indexer timeout in milliseconds (covers headers + body read).
+  searchTimeoutMs: 10000
+  # Maximum merged result window and caps `limits max`.
+  maxResults: 1000
+  # Signed grab link lifetime in hours.
+  grabLinkTtlHours: 24
+  # User-Agent sent upstream. Omit to use the built-in desktop Chrome UA.
+  upstreamUserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+  # Optional global proxy for all upstream searches and grabs.
+  # proxyUrl: "http://proxyuser:proxypass@proxy.example.com:8080"
+
+logging:
+  # debug | info | warn | error; overridden by LOG_LEVEL.
+  level: info
+
+indexers:
+  - name: miatrix
+    url: https://nzb.example.net # placeholder: Miatrix Newznab base URL
+    apiPath: /api
+    enabled: true
+    timeoutMs: 10000
+    priority: 10
+    catMode: passthrough
+    # Miatrix's advertised limits max is lower than maxResults.
+    maxUpstreamLimit: 100
+
+  - name: althub
+    url: https://api.althub.example.com # placeholder: AltHub Newznab base URL
+    apiPath: /api
+    enabled: true
+    timeoutMs: 15000
+    # Optional per-indexer proxy/User-Agent overrides:
+    # proxyUrl: ""                       # empty string forces a direct connection
+    # userAgent: "Mozilla/5.0 (X11; Linux x86_64) ..."
+    priority: 20
+    catMode: passthrough
+    catMap:
+      "2000": "2040" # Movies -> Movies/HD for this indexer
+      "5000": "5030" # TV -> TV/HD for this indexer
+    maxUpstreamLimit: 100
+
+  - name: ninjacentral
+    url: https://api.ninjacentral.example # placeholder: NinjaCentral Newznab base URL
+    apiPath: /api
+    enabled: true
+    priority: 30
+    catMode: passthrough
+    maxUpstreamLimit: 100
+    # Add only if this indexer serves NZB files from a different host:
+    # grabHosts:
+    #   - downloads.ninjacentral.example
+```
+
+## Example `secrets.yaml`
+
+```yaml
+auth:
+  # Client API keys accepted on /api via `apikey` query param or X-Api-Key.
+  # Use one per client/deployment so they rotate independently; AIOStreams
+  # users enter one of these as the addon API key.
+  apiKeys:
+    - "replace-with-client-key-for-aiostreams-0001"
+    - "replace-with-client-key-for-aiostreams-0002"
+
+# HMAC-SHA256 key for signed grab tokens. At least 32 characters; generate
+# with: openssl rand -base64 48
+# Use the SAME value on every replica. Rotating it invalidates all
+# outstanding grab links.
+grabSecret: "replace-with-openssl-rand-base64-48-output-at-least-32-chars"
+
+# Upstream indexer API keys, joined to config.yaml indexers by exact `name`.
+# Every enabled indexer needs a non-empty key; disabled ones may omit it.
+# Unmatched entries are ignored.
+indexers:
+  - name: miatrix
+    apiKey: "replace-with-miatrix-upstream-api-key"
+  - name: althub
+    apiKey: "replace-with-althub-upstream-api-key"
+  - name: ninjacentral
+    apiKey: "replace-with-ninjacentral-upstream-api-key"
+```
+
+### Secrets reference
 
 | Field            | Type                                | Meaning                                                                                                                                                                        |
 | ---------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -91,44 +193,70 @@ Each entry is one upstream Newznab indexer. Names must be unique and non-empty.
 | `grabSecret`     | string, at least 32 characters      | HMAC-SHA256 key for stateless grab tokens. Generate with `openssl rand -base64 48`. Must be identical across all replicas. Rotating it invalidates all outstanding grab links. |
 | `indexers[]`     | list of `{ name, apiKey }`          | Upstream API keys joined to config `indexers` by `name`. Enabled indexers must have a non-empty key; unknown names are ignored.                                                |
 
-Client key authentication: the `apikey` query parameter is authoritative when present (a wrong query key does not fall back to `X-Api-Key`). Keys are compared in constant time.
+Client key authentication: the `apikey` query parameter is authoritative when present (a wrong query key does not fall back to `X-Api-Key`). Keys are compared in constant time. Rotating a client key requires restarting the aggregator and updating AIOStreams (existing enclosure links embed the old key and stop authenticating).
 
 Secrets are never written to logs, error messages, metrics labels, HTTP responses, or health endpoints. Errors name settings or indexer names, never values. Proxy URLs (including credentials) are never logged.
 
-## Fail-fast startup validation
+## Category handling
 
-The process exits non-zero **before binding any port** when any of the following occur:
-
-- `CONFIG_PATH` or `SECRETS_PATH` is unreadable or contains invalid YAML.
-- Either root document is not a mapping or fails schema validation (wrong types, out-of-range values, invalid URLs, invalid `publicBaseUrl`/proxy URLs, invalid `apiPath`, empty `catMap` keys/values).
-- Duplicate or blank indexer `name` in config, or duplicate/blank indexer `name` in secrets.
-- A configured enabled indexer has no matching non-empty `apiKey` in secrets.
-- `auth.apiKeys` is empty or contains a blank key.
-- `grabSecret` is missing, empty, or shorter than 32 characters (no ephemeral secret is generated).
-- `PORT` is not an integer from 1 to 65535, or `logging.level`/`LOG_LEVEL` is not `debug|info|warn|error`.
-
-## Default category behaviour
-
-The default movie/TV category list is:
+The default movie/TV category list (also advertised by `t=caps`) is:
 
 ```
 2000,2010,2020,2030,2040,2045,2050,2060,5000,5010,5020,5030,5040,5045,5050,5060,5070,5080,5090
 ```
 
-For each search, the effective `cat` for an indexer is:
+For each search and each indexer, the effective `cat` is resolved as follows:
 
-1. `catMode: strip` → no `cat` parameter is sent (the default list is not sent either).
-2. Otherwise the client's `cat` when provided and non-blank, else the default list above.
-3. If `catMap` is set, each comma-separated code is replaced when mapped and kept otherwise.
+1. `catMode: strip` → no `cat` parameter is sent at all (the default list is not sent either). `strip` wins over `catMap`.
+2. Otherwise the client's `cat` is used when provided and non-blank; if the client omitted/blanked `cat`, the default list above is used.
+3. If `catMap` is set, each comma-separated code is replaced when mapped and kept unchanged when not mapped.
 
-This ensures clients that omit `cat` (AIOStreams' default query style) still receive the categories advertised by `t=caps`.
+This ensures clients that omit `cat` (AIOStreams' default query style) still get the categories advertised by `t=caps`.
 
-## Search forwarding and merging
+## Result limits and upstream widening
 
-- Supported parameters forwarded upstream: `q`, `imdbid`, `tmdbid`, `tvdbid`, `season`, `ep`, `year`, `cat`. `extended=1` is always sent. `limit` is widened as described above and `offset=0` is always sent. The caller's `apikey` and all other parameters are never forwarded; the indexer's own key is injected.
-- Every enabled indexer is queried in parallel. A timeout, network error, non-2xx response, or malformed XML from one indexer is isolated: that indexer is omitted and the rest still return HTTP 200. If all fail, the response is HTTP 200 with zero items.
-- Default pagination: `limit=100`, `offset=0`. `limit` is clamped to `maxResults`. Malformed/negative/non-integer pagination returns HTTP 400, Newznab code 200.
+- Client `offset` defaults to `0`; client `limit` defaults to `100`. Both must be non-negative integers, otherwise the request fails with HTTP 400 / Newznab code 200.
+- Effective page: `limit = min(client limit, maxResults - offset)`. If `offset >= maxResults`, no upstream indexer is queried and an empty result set is returned (still HTTP 200).
+- Because the aggregator merges results from several indexers and deduplicates them, it cannot ask upstreams for just one page. It asks each indexer for everything up to the end of the requested page: **`upstreamLimit = min(offset + limit, maxResults, indexer.maxUpstreamLimit)`**, always with **`offset=0`**. Example: `maxResults: 1000`, `limit=10`, `offset=20` → upstream `limit=30, offset=0`; then the merged/deduplicated/sorted set is sliced to items `[20, 30)`.
+- `maxUpstreamLimit` caps the `limit` sent to one indexer. Many indexers advertise a caps `limits max` of 100; set `maxUpstreamLimit: 100` so the aggregator never asks for more than the indexer accepts. It defaults to `aggregator.maxResults`.
+- The response's `<newznab:response total>` is the merged deduplicated count before slicing — a lower bound that may vary across pages and indexers.
+
+## `grabHosts`
+
+By default, an upstream enclosure URL is accepted only if its origin (scheme, host, port) equals the indexer's `url` origin. Some indexers return NZB download links on a different hostname (e.g. `downloads.example.net` while the API is `api.example.net`). Without `grabHosts` those items are silently dropped from search results and the log shows one aggregated warning per indexer per search:
+
+```json
+{
+  "ts": "...",
+  "level": "warn",
+  "msg": "upstream search items dropped",
+  "indexer": "althub",
+  "droppedItems": 25,
+  "firstEnclosureHost": "downloads.althub.example.com"
+}
+```
+
+Fix: add the exact hostname to that indexer's `grabHosts` list. Entries are bare hostnames (no scheme, port, or path), matched case-insensitively against the enclosure hostname; they are trusted for enclosure URLs, grab token targets, and grab/search redirect targets. Hosts in `grabHosts` receive the indexer's API key when fetched. Host-rejected drops do **not** increment `aggregator_indexer_errors_total`; other mapping rejections (missing/malformed enclosure, non-HTTP scheme, oversized signed URL) do (`reason="invalid_response"`) and log `dropped` with `reason: "invalid_response"`.
+
+## Fail-fast startup validation
+
+The process logs `startup failed` and exits with code 1 **before binding any port** when any of the following occur:
+
+- `CONFIG_PATH` or `SECRETS_PATH` is unreadable or contains invalid YAML.
+- Either root document is not a mapping or fails schema validation (wrong types, out-of-range values, invalid URLs, invalid `publicBaseUrl`/proxy URLs, invalid `apiPath`, invalid `grabHosts` hostname, empty `catMap` keys/values).
+- Duplicate or blank indexer `name` in config, or duplicate/blank indexer `name` in secrets (`indexers[].name`).
+- A configured enabled indexer has no matching non-empty `apiKey` in secrets.
+- `auth.apiKeys` is empty or contains a blank key.
+- `grabSecret` is missing, empty, or shorter than 32 characters (no ephemeral secret is generated).
+- `PORT` is not an integer from 1 to 65535, or `logging.level`/`LOG_LEVEL` is not `debug|info|warn|error`.
+
+## Search forwarding, merging and enclosure validation
+
+- Supported parameters forwarded upstream: `t`, `q`, `imdbid`, `tmdbid`, `tvdbid`, `season`, `ep`, `year`, `cat`. `extended=1` is always sent. `limit` is widened as described above and `offset=0` is always sent. The caller's `apikey` and all other parameters are never forwarded; the indexer's own key is injected as the `apikey` query parameter.
+- Every enabled indexer is queried in parallel. A timeout, network error, non-2xx response, malformed XML, or Newznab error document from one indexer is isolated: that indexer is omitted and the rest still return HTTP 200. If all fail, the response is HTTP 200 with zero items.
 - `t=caps` is generated locally without contacting upstream indexers.
+- Upstream search response bodies are capped at 32 MiB (declared `Content-Length` or streamed bytes); larger responses are rejected as `invalid_response`.
+- Redirects (search and grab) are followed manually, at most 3 hops, only to `http`/`https` URLs on the indexer origin or a `grabHosts` hostname.
 
 ### Deduplication rule
 
@@ -142,32 +270,14 @@ For each duplicate group the survivor is chosen by lowest `priority`, then index
 
 ### Ordering and pagination
 
-Results are sorted by `pubDate` descending; items with missing or unparseable dates come last. Exact-`pubDate` ties are broken by indexer `priority` ascending, then indexer `name` ascending, then GUID ascending. `offset` and `limit` are applied after merge/dedup/sort. The `<newznab:response total>` value is the merged deduplicated count before slicing (a lower bound that may vary across pages).
+Results are sorted by `pubDate` descending; items with missing or unparseable dates come last. Exact-`pubDate` ties are broken by indexer `priority` ascending, then indexer `name` ascending, then GUID ascending. `offset` and `limit` are applied after merge/dedup/sort.
 
 ### Enclosure validation
 
-An upstream enclosure URL is accepted only if it resolves to an absolute `http`/`https` URL whose origin equals the configured `indexer.url` origin and the resulting signed aggregator grab URL is at most 2048 characters. Otherwise the item is dropped and counted in `aggregator_indexer_errors_total{indexer, reason="invalid_response"}`. Enclosure `type` is normalized to contain `nzb` (default `application/x-nzb`).
-
-## Metrics
-
-`GET /metrics` is unauthenticated and returns Prometheus text exposition format 0.0.4. Metrics are process-local and reset on restart; scrape every replica and aggregate in Prometheus. Labels are low-cardinality: only configured indexer names plus fixed enums.
-
-| Metric                                        | Type      | Labels                                                                              | Meaning                                                                                                                                                                                     |
-| --------------------------------------------- | --------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `aggregator_searches_total`                   | counter   | none                                                                                | Accepted client searches (`movie`, `tvsearch`, `search`).                                                                                                                                   |
-| `aggregator_search_duration_seconds`          | histogram | none                                                                                | Total client search duration in seconds.                                                                                                                                                    |
-| `aggregator_search_results_total`             | counter   | `indexer`                                                                           | Parsed upstream items returned per indexer, before deduplication.                                                                                                                           |
-| `aggregator_indexer_requests_total`           | counter   | `indexer`, `status` (`success` \| `error` \| `timeout`)                             | Every upstream request (search and grab) by outcome.                                                                                                                                        |
-| `aggregator_indexer_request_duration_seconds` | histogram | `indexer`                                                                           | Upstream request duration in seconds.                                                                                                                                                       |
-| `aggregator_indexer_errors_total`             | counter   | `indexer`, `reason` (`timeout` \| `network` \| `http_status` \| `invalid_response`) | Failed upstream requests and dropped mapping items.                                                                                                                                         |
-| `aggregator_active_upstream_requests`         | gauge     | `indexer`                                                                           | In-flight upstream requests.                                                                                                                                                                |
-| `aggregator_grabs_total`                      | counter   | `indexer`                                                                           | Successful NZB downloads per indexer. **Use this to see which indexer is used most for pulling NZBs** (e.g. `sum by (indexer) (aggregator_grabs_total)`). Failed grabs do not increment it. |
-| `aggregator_grab_duration_seconds`            | histogram | `indexer`                                                                           | Grab upstream fetch-to-stream duration in seconds.                                                                                                                                          |
-
-`/metrics` is not authenticated. If your network is untrusted, restrict access to `/metrics` at the network layer (see [`deployment.md`](deployment.md)).
+An upstream enclosure URL is accepted only if it is an absolute `http`/`https` URL whose origin equals the configured `indexer.url` origin or whose hostname is in `indexer.grabHosts`, and the resulting signed aggregator grab URL is at most 2048 characters. Otherwise the item is dropped (logged as described under [`grabHosts`](#grabhosts)). Enclosure `type` is normalized to contain `nzb` (default `application/x-nzb`).
 
 ## Logging
 
 One JSON object per line on stdout with `ts`, `level`, `msg`, plus `method`, `path`, `status`, `duration_ms` for requests. `path` retains only the URL path and allowlisted query parameters `t`, `limit`, and `offset`; all other query parameters (including `apikey`, `guid`, and `q`) and all headers are dropped. Upstream failures log indexer name and reason without full upstream URLs or credentials.
 
-The minimum emitted severity is `logging.level` (default `info`), overridden by a non-empty `LOG_LEVEL` environment variable. Lower-severity log lines are suppressed.
+The minimum emitted severity is `logging.level` (default `info`), overridden by a non-empty `LOG_LEVEL` environment variable. Lower-severity log lines are suppressed. See [`observability.md`](observability.md) for fields, levels, and all metrics.
