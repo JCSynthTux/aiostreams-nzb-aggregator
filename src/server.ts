@@ -123,6 +123,7 @@ function normalizeBaseUrl(value: string): string {
 function extractSearchParams(url: URL): SearchParams {
   const params: SearchParams = {};
   for (const key of [
+    "t",
     "q",
     "imdbid",
     "tmdbid",

@@ -296,7 +296,14 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
 
       if (response.body === null) {
         metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
-        logger.warn("grab failed", { indexer: indexer.name, reason: "invalid_response" });
+        logger.warn("grab failed", {
+          indexer: indexer.name,
+          reason: "invalid_response",
+          status: response.status,
+          contentType: response.headers.get("content-type"),
+          bodyBytes: 0,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+        });
         return {
           ok: false,
           status: 500,
@@ -330,7 +337,14 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
       } else {
         metrics.indexerErrorsTotal.inc(indexer.name, "network");
       }
-      logger.warn("grab failed", { indexer: indexer.name, reason });
+      logger.warn("grab failed", {
+        indexer: indexer.name,
+        reason,
+        status: error instanceof UpstreamError ? (error.status ?? null) : null,
+        contentType: null,
+        bodyBytes: 0,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+      });
       return {
         ok: false,
         status: 500,

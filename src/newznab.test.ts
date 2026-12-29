@@ -312,6 +312,42 @@ test("malformed or non-RSS XML throws InvalidResponseError", () => {
   }
 });
 
+test("Newznab error root carries upstream code and description", () => {
+  const xml =
+    '<?xml version="1.0" encoding="UTF-8"?>\n<error code="200" description="Missing parameter"/>\n';
+  let caught: unknown;
+  try {
+    parseUpstreamRss(xml);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(InvalidResponseError);
+  const invalid = caught as InvalidResponseError;
+  expect(invalid.code).toBe("200");
+  expect(invalid.description).toBe("Missing parameter");
+});
+
+test("parser failures carry parser code and description", () => {
+  const cases = [
+    ["", "empty_response", "Empty upstream XML response"],
+    ["<rss><channel><item></rss>", "invalid_xml", "Upstream XML is malformed"],
+    ["<something/>", "not_rss", "Upstream XML is not an RSS document"],
+    ["<rss><title>T</title></rss>", "missing_channel", "Upstream RSS document has no channel"],
+  ] as const;
+  for (const [input, code, description] of cases) {
+    let caught: unknown;
+    try {
+      parseUpstreamRss(input);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(InvalidResponseError);
+    const invalid = caught as InvalidResponseError;
+    expect(invalid.code).toBe(code);
+    expect(invalid.description).toBe(description);
+  }
+});
+
 test("mapItem preserves fields, adds attribution, and preserves upstream attributes", () => {
   const { grabUrlBuilder, calls } = signingBuilder();
   const parsed = parsedItem({

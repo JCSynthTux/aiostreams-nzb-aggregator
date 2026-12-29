@@ -445,6 +445,98 @@ test("parallel fan-out hits both indexers concurrently, dedups, orders, and emit
   }
 });
 
+test("client search type t is forwarded to each upstream for movie, tvsearch, and search", async () => {
+  const harness = createHarness();
+  try {
+    const respond = (_request: Request, url: URL) => {
+      if (url.pathname !== "/api") {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response(
+        rssFeed(
+          [
+            {
+              title: "Type.Item",
+              guid: "type-guid",
+              size: "10",
+              enclosureUrl: `${url.origin}/nzb/type`,
+            },
+          ],
+          url.origin,
+        ),
+        { status: 200, headers: { "Content-Type": "application/xml" } },
+      );
+    };
+    harness.alpha.setHandler(respond);
+    harness.beta.setHandler(respond);
+    for (const t of ["movie", "tvsearch", "search"]) {
+      const response = await harness.app.request(searchPath({ t, q: "query" }));
+      expect(response.status).toBe(200);
+      const parsed = parseRss(await response.text());
+      expect(parsed.items).toHaveLength(1);
+      const alphaUrl = harness.alpha.requests[harness.alpha.requests.length - 1].url;
+      const betaUrl = harness.beta.requests[harness.beta.requests.length - 1].url;
+      expect(alphaUrl.searchParams.get("t")).toBe(t);
+      expect(betaUrl.searchParams.get("t")).toBe(t);
+    }
+    expect(harness.alpha.requests).toHaveLength(3);
+    expect(harness.beta.requests).toHaveLength(3);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("production failure fixture: upstream without t returns Newznab error 200, with t returns items", async () => {
+  const harness = createHarness();
+  try {
+    const errorBody =
+      '<?xml version="1.0" encoding="UTF-8"?>\n<error code="200" description="Missing parameter"/>\n';
+    const handler = (_request: Request, url: URL) => {
+      if (url.pathname !== "/api") {
+        return new Response("not found", { status: 404 });
+      }
+      if (url.searchParams.get("t") === null) {
+        return new Response(errorBody, {
+          status: 200,
+          headers: { "Content-Type": "application/xml" },
+        });
+      }
+      return new Response(
+        rssFeed(
+          [
+            {
+              title: "Production.Item",
+              guid: "prod-guid",
+              size: "100",
+              enclosureUrl: `${url.origin}/nzb/prod`,
+            },
+          ],
+          url.origin,
+        ),
+        { status: 200, headers: { "Content-Type": "application/xml" } },
+      );
+    };
+    harness.alpha.setHandler(handler);
+    harness.beta.setHandler(handler);
+    const response = await harness.app.request(
+      searchPath({ t: "tvsearch", tvdbid: "12345", season: "1", ep: "1" }),
+    );
+    expect(response.status).toBe(200);
+    const parsed = parseRss(await response.text());
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0].title).toBe("Production.Item");
+    for (const upstream of [harness.alpha, harness.beta]) {
+      expect(upstream.requests).toHaveLength(1);
+      expect(upstream.requests[0].url.searchParams.get("t")).toBe("tvsearch");
+      expect(upstream.requests[0].url.searchParams.get("apikey")).toBe(
+        upstream === harness.alpha ? ALPHA_KEY : BETA_KEY,
+      );
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("grab via emitted enclosure URL streams exact upstream bytes with NZB headers and injected key", async () => {
   const nzbBytes = new Uint8Array([
     0x4e, 0x5a, 0x42, 0x2d, 0x44, 0x41, 0x54, 0x41, 0x00, 0xff, 0x0a,
@@ -925,6 +1017,7 @@ test("AIOStreams-shape smoke: parsed caps, tvsearch with apikey last, nzb enclos
     expect(harness.beta.requests).toHaveLength(1);
 
     const alphaQuery = harness.alpha.requests[0].url.searchParams;
+    expect(alphaQuery.get("t")).toBe("tvsearch");
     expect(alphaQuery.get("extended")).toBe("1");
     expect(alphaQuery.get("limit")).toBe("100");
     expect(alphaQuery.get("offset")).toBe("0");

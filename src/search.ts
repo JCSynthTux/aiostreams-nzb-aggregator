@@ -14,6 +14,7 @@ import { RedirectError, type UpstreamClient, UpstreamError } from "./upstream-cl
 export const MAX_UPSTREAM_BODY_BYTES = 32 * 1024 * 1024;
 
 export interface SearchParams {
+  t?: string;
   q?: string;
   imdbid?: string;
   tmdbid?: string;
@@ -75,6 +76,25 @@ export interface BuildUpstreamQueryOptions {
 }
 
 const FORWARDED_PARAMETERS = ["q", "imdbid", "tmdbid", "tvdbid", "season", "ep", "year"] as const;
+const SEARCH_TYPES = new Set(["movie", "tvsearch", "search"]);
+
+function resolveSearchType(t: string | undefined): string {
+  const trimmed = t?.trim();
+  return trimmed !== undefined && SEARCH_TYPES.has(trimmed) ? trimmed : "search";
+}
+
+function sanitizeLogDetail(input: string): string {
+  let singleLine = "";
+  for (const character of input) {
+    const code = character.codePointAt(0) ?? 0;
+    singleLine += code <= 0x1f || code === 0x7f ? " " : character;
+  }
+  const redacted = singleLine
+    .trim()
+    .replace(/\?[^\s"'<>]*/gu, "?[redacted]")
+    .replace(/(apikey|cookie|proxy)=[^\s&"'<>]*/giu, "$1=[redacted]");
+  return redacted.length > 200 ? `${redacted.slice(0, 200)}...` : redacted;
+}
 
 function parseNonNegativeInteger(
   name: "limit" | "offset",
@@ -145,6 +165,7 @@ export function buildUpstreamQuery(
   const upstreamLimit =
     options.upstreamLimit ?? normalizePagination(params, options.maxResults).upstreamLimit;
   const query = new URLSearchParams();
+  query.set("t", resolveSearchType(params.t));
 
   for (const key of FORWARDED_PARAMETERS) {
     const value = params[key];
@@ -408,7 +429,12 @@ function buildEnclosureUrl(publicOrigin: string, callerKey: string, token: strin
   return `${base}/api?t=get&guid=${encodeURIComponent(token)}&apikey=${encodeURIComponent(callerKey)}`;
 }
 
-async function readBodyText(body: ReadableStream<Uint8Array>): Promise<string> {
+interface BodyReadResult {
+  text: string;
+  bytes: number;
+}
+
+async function readBodyText(body: ReadableStream<Uint8Array>): Promise<BodyReadResult> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const chunks: string[] = [];
@@ -426,12 +452,15 @@ async function readBodyText(body: ReadableStream<Uint8Array>): Promise<string> {
         } catch {
           // Ignore cancel errors on an already errored stream.
         }
-        throw new InvalidResponseError("Upstream response body exceeds size limit");
+        throw new InvalidResponseError("Upstream response body exceeds size limit", {
+          code: "body_too_large",
+          bodyBytes: totalBytes,
+        });
       }
       chunks.push(decoder.decode(value, { stream: true }));
     }
     chunks.push(decoder.decode());
-    return chunks.join("");
+    return { text: chunks.join(""), bytes: totalBytes };
   } finally {
     try {
       reader.releaseLock();
@@ -474,6 +503,34 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
       const enabledIndexers = config.indexers.filter((indexer) => indexer.enabled);
 
       const queryIndexer = async (indexer: ResolvedIndexer): Promise<MappedItem[]> => {
+        const indexerStartedAt = nowMs();
+        let responseStatus: number | null = null;
+        let responseContentType: string | null = null;
+        let responseBodyBytes = 0;
+        const elapsedMs = (): number => Math.max(0, nowMs() - indexerStartedAt);
+        const responseFields = () => ({
+          status: responseStatus,
+          contentType: responseContentType,
+          bodyBytes: responseBodyBytes,
+          elapsedMs: elapsedMs(),
+        });
+        const logInvalidResponse = (detail?: { code: string; description: string }): void => {
+          metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+          logger.warn("upstream search response invalid", {
+            indexer: indexer.name,
+            reason: "invalid_response",
+            ...responseFields(),
+            ...(detail === undefined
+              ? {}
+              : {
+                  detail: {
+                    code: sanitizeLogDetail(detail.code),
+                    description: sanitizeLogDetail(detail.description),
+                  },
+                }),
+          });
+        };
+
         let url: URL;
         try {
           url = buildUpstreamUrl(params, indexer, {
@@ -495,11 +552,14 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             timeoutMs: indexer.timeoutMs,
             signal: ctx.signal,
           });
+          responseStatus = response.status;
+          responseContentType = response.headers.get("content-type");
           if (response.body === null) {
             metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
             logger.warn("upstream search failed", {
               indexer: indexer.name,
               reason: "invalid_response",
+              ...responseFields(),
             });
             return [];
           }
@@ -509,20 +569,22 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             logger.warn("upstream search response too large", {
               indexer: indexer.name,
               reason: "invalid_response",
+              ...responseFields(),
             });
             return [];
           }
 
           let xmlText: string;
           try {
-            xmlText = await readBodyText(response.body);
+            const bodyResult = await readBodyText(response.body);
+            xmlText = bodyResult.text;
+            responseBodyBytes = bodyResult.bytes;
           } catch (error) {
             if (error instanceof InvalidResponseError) {
-              metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
-              logger.warn("upstream search response invalid", {
-                indexer: indexer.name,
-                reason: "invalid_response",
-              });
+              if (error.bodyBytes !== undefined) {
+                responseBodyBytes = error.bodyBytes;
+              }
+              logInvalidResponse({ code: error.code, description: error.description });
               return [];
             }
             throw error;
@@ -532,18 +594,10 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             parsed = parseUpstreamRss(xmlText);
           } catch (error) {
             if (error instanceof InvalidResponseError) {
-              metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
-              logger.warn("upstream search response invalid", {
-                indexer: indexer.name,
-                reason: "invalid_response",
-              });
+              logInvalidResponse({ code: error.code, description: error.description });
               return [];
             }
-            metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
-            logger.warn("upstream search response invalid", {
-              indexer: indexer.name,
-              reason: "invalid_response",
-            });
+            logInvalidResponse({ code: "parse_error", description: "Unexpected parser failure" });
             return [];
           }
 
@@ -585,13 +639,10 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             logger.warn("upstream search failed", {
               indexer: indexer.name,
               reason: "invalid_response",
+              ...responseFields(),
             });
           } else if (error instanceof InvalidResponseError) {
-            metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
-            logger.warn("upstream search response invalid", {
-              indexer: indexer.name,
-              reason: "invalid_response",
-            });
+            logInvalidResponse({ code: error.code, description: error.description });
           } else if (error instanceof UpstreamError) {
             logger.warn("upstream search failed", {
               indexer: indexer.name,

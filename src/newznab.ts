@@ -4,10 +4,23 @@ import { sameOrigin } from "./upstream-client";
 
 export const NEWZNAB_NAMESPACE = "http://www.newznab.com/DTD/2010/feeds/attributes/";
 
+export interface InvalidResponseOptions {
+  code?: string;
+  description?: string;
+  bodyBytes?: number;
+}
+
 export class InvalidResponseError extends Error {
-  constructor(message = "Malformed upstream XML response") {
+  readonly code: string;
+  readonly description: string;
+  readonly bodyBytes?: number;
+
+  constructor(message = "Malformed upstream XML response", options: InvalidResponseOptions = {}) {
     super(message);
     this.name = "InvalidResponseError";
+    this.code = options.code ?? "parse_error";
+    this.description = options.description ?? message;
+    this.bodyBytes = options.bodyBytes;
   }
 }
 
@@ -355,34 +368,48 @@ function parseAttrs(value: unknown): ParsedAttr[] {
 
 export function parseUpstreamRss(xmlText: string): ParsedItem[] {
   if (typeof xmlText !== "string" || xmlText.trim().length === 0) {
-    throw new InvalidResponseError("Empty upstream XML response");
+    throw new InvalidResponseError("Empty upstream XML response", { code: "empty_response" });
   }
 
   const validation = XMLValidator.validate(xmlText);
   if (validation !== true) {
-    throw new InvalidResponseError();
+    throw new InvalidResponseError("Upstream XML is malformed", { code: "invalid_xml" });
   }
 
   let parsed: unknown;
   try {
     parsed = upstreamParser.parse(xmlText);
   } catch {
-    throw new InvalidResponseError();
+    throw new InvalidResponseError("Upstream XML is malformed", { code: "invalid_xml" });
+  }
+
+  if (isRecord(parsed) && isRecord(parsed.error)) {
+    const code = attrOfRecord(parsed.error, "@_code") ?? "unknown";
+    const description =
+      attrOfRecord(parsed.error, "@_description") ?? "Upstream returned a Newznab error";
+    throw new InvalidResponseError(`Upstream returned Newznab error ${code}: ${description}`, {
+      code,
+      description,
+    });
   }
 
   if (!isRecord(parsed) || !isRecord(parsed.rss)) {
-    throw new InvalidResponseError("Upstream XML is not an RSS document");
+    throw new InvalidResponseError("Upstream XML is not an RSS document", { code: "not_rss" });
   }
   const rss = parsed.rss;
   if (!("channel" in rss)) {
-    throw new InvalidResponseError("Upstream RSS document has no channel");
+    throw new InvalidResponseError("Upstream RSS document has no channel", {
+      code: "missing_channel",
+    });
   }
   const channel = rss.channel;
   if (channel === "" || channel === null || channel === undefined) {
     return [];
   }
   if (!isRecord(channel)) {
-    throw new InvalidResponseError("Upstream RSS channel is malformed");
+    throw new InvalidResponseError("Upstream RSS channel is malformed", {
+      code: "malformed_channel",
+    });
   }
 
   const rawItems = channel.item;
@@ -391,7 +418,7 @@ export function parseUpstreamRss(xmlText: string): ParsedItem[] {
   const items: ParsedItem[] = [];
   for (const rawItem of itemList) {
     if (!isRecord(rawItem)) {
-      throw new InvalidResponseError("Upstream RSS item is malformed");
+      throw new InvalidResponseError("Upstream RSS item is malformed", { code: "malformed_item" });
     }
     const item: ParsedItem = {
       title: textOf(rawItem.title) ?? "",

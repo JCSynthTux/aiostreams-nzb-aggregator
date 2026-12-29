@@ -217,6 +217,7 @@ test("pagination defaults, clamping, widened limit, and invalid values", () => {
 
 test("buildUpstreamQuery applies allowlist, defaults, catMap, strip, extended=1, widened limit, offset=0", () => {
   const params = mapParams({
+    t: "tvsearch",
     q: "show",
     imdbid: "tt1",
     tmdbid: "123",
@@ -237,6 +238,8 @@ test("buildUpstreamQuery applies allowlist, defaults, catMap, strip, extended=1,
     maxResults: 1000,
     defaultCats: DEFAULT_CATS,
   });
+  expect(Array.from(query.keys())[0]).toBe("t");
+  expect(query.get("t")).toBe("tvsearch");
   expect(query.get("q")).toBe("show");
   expect(query.get("imdbid")).toBe("tt1");
   expect(query.get("tmdbid")).toBe("123");
@@ -250,7 +253,6 @@ test("buildUpstreamQuery applies allowlist, defaults, catMap, strip, extended=1,
   expect(query.get("offset")).toBe("0");
   expect(query.has("apikey")).toBe(false);
   expect(query.has("foo")).toBe(false);
-  expect(query.has("t")).toBe(false);
 
   const beta: Pick<ResolvedIndexer, "catMode" | "catMap"> = {
     catMode: "passthrough",
@@ -261,11 +263,12 @@ test("buildUpstreamQuery applies allowlist, defaults, catMap, strip, extended=1,
   ).toBe("2000,5000");
 
   const omittedCat = mapParams({ q: "show" });
-  expect(
-    buildUpstreamQuery(omittedCat, beta, { maxResults: 1000, defaultCats: DEFAULT_CATS }).get(
-      "cat",
-    ),
-  ).toBe(DEFAULT_CATS);
+  const omittedCatQuery = buildUpstreamQuery(omittedCat, beta, {
+    maxResults: 1000,
+    defaultCats: DEFAULT_CATS,
+  });
+  expect(omittedCatQuery.get("cat")).toBe(DEFAULT_CATS);
+  expect(omittedCatQuery.get("t")).toBe("search");
 
   const strip: Pick<ResolvedIndexer, "catMode" | "catMap"> = {
     catMode: "strip",
@@ -296,12 +299,17 @@ test("buildUpstreamQuery applies allowlist, defaults, catMap, strip, extended=1,
 
 test("buildUpstreamUrl uses configured origin and apiPath without caller query", () => {
   const indexer = makeIndexer("https://alpha.example", { apiPath: "/custom/api" });
-  const url = buildUpstreamUrl(mapParams({ q: "matrix", apikey: "caller-key" }), indexer, {
-    maxResults: 1000,
-    defaultCats: DEFAULT_CATS,
-  });
+  const url = buildUpstreamUrl(
+    mapParams({ t: "movie", q: "matrix", apikey: "caller-key" }),
+    indexer,
+    {
+      maxResults: 1000,
+      defaultCats: DEFAULT_CATS,
+    },
+  );
   expect(url.origin).toBe("https://alpha.example");
   expect(url.pathname).toBe("/custom/api");
+  expect(url.searchParams.get("t")).toBe("movie");
   expect(url.searchParams.get("q")).toBe("matrix");
   expect(url.searchParams.get("apikey")).toBeNull();
   expect(url.searchParams.get("extended")).toBe("1");
@@ -431,6 +439,155 @@ test("supported parameters are forwarded with extended=1 and caller key/unknown 
     expect(server.requests[0]).not.toContain("client-key");
     expect(server.requests[0]).not.toContain("foo=bar");
     expect(server.requests[0]).not.toContain("extended=0");
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("client search type t is forwarded to upstream indexers for movie, tvsearch, and search", async () => {
+  const server = startServer((req) => {
+    const origin = new URL(req.url).origin;
+    return new Response(
+      rssFeed([{ title: "Item", guid: "g1", size: "10", enclosureUrl: `${origin}/nzb/1` }], origin),
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin, { apiKey: "upstream-alpha-key" });
+    const harness = createHarness(makeConfig([indexer]));
+    for (const t of ["movie", "tvsearch", "search"]) {
+      await harness.service.search(mapParams({ t, q: "query" }), {
+        publicOrigin: "https://nzb.example.com",
+        callerKey: CLIENT_KEY,
+      });
+      const received = new URL(server.requests[server.requests.length - 1]);
+      expect(received.searchParams.get("t")).toBe(t);
+      expect(received.searchParams.get("apikey")).toBe("upstream-alpha-key");
+    }
+    expect(server.requests).toHaveLength(3);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("production failure fixture: missing t yields Newznab error 200 and valid RSS when t is present", async () => {
+  const errorBody =
+    '<?xml version="1.0" encoding="UTF-8"?>\n<error code="200" description="Missing parameter"/>\n';
+  const server = startServer((req) => {
+    const url = new URL(req.url);
+    if (url.searchParams.get("t") === null) {
+      return new Response(errorBody, {
+        status: 200,
+        headers: { "Content-Type": "application/xml" },
+      });
+    }
+    const origin = url.origin;
+    return new Response(
+      rssFeed(
+        [
+          {
+            title: "Ubuntu.ISO",
+            guid: "ubuntu-guid",
+            size: "100",
+            enclosureUrl: `${origin}/nzb/ubuntu`,
+          },
+        ],
+        origin,
+      ),
+      { status: 200, headers: { "Content-Type": "application/xml" } },
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin);
+    const harness = createHarness(makeConfig([indexer]));
+    const result = await harness.service.search(mapParams({ t: "search", q: "ubuntu" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(result.items.map((item) => item.title)).toEqual(["Ubuntu.ISO"]);
+    expect(
+      harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
+    ).toBeUndefined();
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("upstream Newznab error root is invalid_response and logs diagnostics without secrets", async () => {
+  const errorBody =
+    '<?xml version="1.0" encoding="UTF-8"?>\n<error code="200" description="Missing parameter"/>\n';
+  const server = startServer(
+    () =>
+      new Response(errorBody, {
+        status: 200,
+        headers: { "Content-Type": "application/xml; charset=utf-8" },
+      }),
+  );
+  try {
+    const indexer = makeIndexer(server.origin, { apiKey: "upstream-alpha-secret" });
+    const harness = createHarness(makeConfig([indexer]));
+    const result = await harness.service.search(
+      mapParams({ t: "search", q: "ubuntu", apikey: "caller-secret-key" }),
+      { publicOrigin: "https://nzb.example.com", callerKey: "caller-secret-key" },
+    );
+    expect(result.items).toHaveLength(0);
+    expect(
+      harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
+    ).toBe(1);
+    const logs = harness.rawLogs();
+    const lines = logs
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const warning = lines.find((line) => line.msg === "upstream search response invalid");
+    expect(warning).toBeDefined();
+    expect(warning?.indexer).toBe("alpha");
+    expect(warning?.reason).toBe("invalid_response");
+    expect(warning?.status).toBe(200);
+    expect(warning?.contentType).toBe("application/xml; charset=utf-8");
+    expect(warning?.bodyBytes).toBe(Buffer.byteLength(errorBody));
+    expect(typeof warning?.elapsedMs).toBe("number");
+    expect(warning?.detail).toEqual({ code: "200", description: "Missing parameter" });
+    expect(logs).not.toContain("upstream-alpha-secret");
+    expect(logs).not.toContain("caller-secret-key");
+    expect(logs).not.toContain("/api?");
+    expect(logs).not.toContain("apikey");
+    expect(logs).not.toContain("cookie");
+    expect(logs).not.toContain("proxy");
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("malformed upstream XML log carries parser detail and response metadata", async () => {
+  const garbledBody = "<rss><channel><item></rss>";
+  const server = startServer(
+    () =>
+      new Response(garbledBody, {
+        status: 200,
+        headers: { "Content-Type": "text/xml" },
+      }),
+  );
+  try {
+    const indexer = makeIndexer(server.origin);
+    const harness = createHarness(makeConfig([indexer]));
+    await harness.service.search(mapParams({ t: "search", q: "x" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    const lines = harness
+      .rawLogs()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const warning = lines.find((line) => line.msg === "upstream search response invalid");
+    expect(warning?.detail).toEqual({
+      code: "invalid_xml",
+      description: "Upstream XML is malformed",
+    });
+    expect(warning?.status).toBe(200);
+    expect(warning?.contentType).toBe("text/xml");
+    expect(warning?.bodyBytes).toBe(Buffer.byteLength(garbledBody));
+    expect(typeof warning?.elapsedMs).toBe("number");
   } finally {
     server.server.stop(true);
   }
