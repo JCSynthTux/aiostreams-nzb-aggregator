@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.4.2] - 2026-12-29
+
+### Fixed
+
+- **search:** harden upstream diagnostics, trusted grab hosts, and limit caps ([d940181](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/d9401818ff6cfdde97d81338d56b91fef3887798))
+
 ## [0.4.1] - 2026-12-29
 
 ### Fixed
