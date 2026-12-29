@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.4.3] - 2026-12-29
+
+### Other
+
+<details>
+<summary>Other changes</summary>
+
+- expand operator documentation for v0.4.2 ([7a6747a](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/7a6747a818c5502ddfa39fc5870b450b0caaab62))
+
+</details>
+
 ## [0.4.2] - 2026-12-29
 
 ### Fixed
