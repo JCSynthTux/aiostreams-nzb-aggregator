@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- **config:** add logging.level config key with LOG_LEVEL override ([cdeeff3](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/cdeeff38f3ea60a34b76f58d6d7bc763e55bd56c))
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
