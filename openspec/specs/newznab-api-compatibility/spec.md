@@ -50,7 +50,22 @@ The aggregator SHALL accept `GET /api` requests with `t=movie`, `t=tvsearch`, an
 - **AND** the body is Newznab XML with error code 200
 
 ### Requirement: Search parameter forwarding
-For searches the aggregator SHALL forward only these supported parameters when present: `q`, `imdbid`, `tmdbid`, `tvdbid`, `season`, `ep`, `year`, `cat`, `limit`, `offset`, plus `extended`. When `cat` is omitted, the effective category defaults per `aggregator-search-fanout`. The client's `apikey` (replaced by each indexer's own key) and all unsupported parameters MUST NOT be forwarded.
+On searches the aggregator SHALL forward only supported parameters when present: `t`, `q`, `imdbid`, `tmdbid`, `tvdbid`, `season`, `ep`, `year`, `cat`, `limit`, `offset`, plus `extended`. The client's search type `t` (`movie`, `tvsearch`, or `search`) MUST be forwarded to every upstream indexer. When `cat` is omitted, effective category defaults follow `aggregator-search-fanout`. The client's `apikey` (replaced by each indexer's key) and unsupported parameters MUST NOT be forwarded.
+
+#### Scenario: tvsearch forwarded
+- **GIVEN** an enabled indexer named `alpha`
+- **WHEN** a client sends a `t=tvsearch` search
+- **THEN** the upstream request to `alpha` has `t=tvsearch`
+
+#### Scenario: movie forwarded
+- **GIVEN** an enabled indexer named `alpha`
+- **WHEN** a client sends a `t=movie` search
+- **THEN** the upstream request to `alpha` has `t=movie`
+
+#### Scenario: search forwarded
+- **GIVEN** an enabled indexer named `alpha`
+- **WHEN** a client sends a `t=search` search
+- **THEN** the upstream request to `alpha` has `t=search`
 
 #### Scenario: Supported parameters forwarded
 - **GIVEN** an enabled indexer named `alpha`
@@ -61,7 +76,7 @@ For searches the aggregator SHALL forward only these supported parameters when p
 #### Scenario: Client key and unsupported parameters not forwarded
 - **GIVEN** an enabled indexer named `alpha` with configured key `upstream-alpha-key`
 - **WHEN** a client sends `t=movie&q=matrix&apikey=client-key&foo=bar`
-- **THEN** the upstream request contains `apikey=upstream-alpha-key`
+- **THEN** the upstream request contains `t=movie` and `apikey=upstream-alpha-key`
 - **AND** the upstream request does not contain `client-key` or `foo=bar`
 
 ### Requirement: Extended attribute always forwarded
