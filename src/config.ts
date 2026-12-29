@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
-import { isLogLevel, type LogLevel } from "./logger";
+import { isLogLevel, LOG_LEVELS, type LogLevel } from "./logger";
 
 export { redactPath } from "./logger";
 
@@ -202,9 +202,14 @@ const AggregatorSchema = z.object({
   proxyUrl: proxyUrlSchema.optional(),
 });
 
+const LoggingSchema = z.object({
+  level: z.enum(LOG_LEVELS, { error: "must be one of debug, info, warn, error" }).default("info"),
+});
+
 const ConfigSchema = z.object({
   server: ServerSchema,
   aggregator: AggregatorSchema,
+  logging: LoggingSchema,
   indexers: z.array(IndexerSchema),
 });
 
@@ -252,6 +257,7 @@ function loadConfigDocument(raw: unknown): z.infer<typeof ConfigSchema> {
   const normalized = {
     server: raw.server === undefined ? {} : raw.server,
     aggregator: raw.aggregator === undefined ? {} : raw.aggregator,
+    logging: raw.logging === undefined ? {} : raw.logging,
     indexers: raw.indexers === undefined ? [] : raw.indexers,
   };
 
@@ -403,8 +409,8 @@ export function loadRuntimeConfig(
     port = parsedPort;
   }
 
-  let logLevel: LogLevel = "info";
-  if (env.LOG_LEVEL !== undefined) {
+  let logLevel: LogLevel = config.logging.level;
+  if (env.LOG_LEVEL !== undefined && env.LOG_LEVEL !== "") {
     if (!isLogLevel(env.LOG_LEVEL)) {
       throw new ConfigError("LOG_LEVEL must be one of debug, info, warn, error");
     }

@@ -67,6 +67,16 @@ aggregator:
   # forces a direct connection for that indexer.
   # proxyUrl: ""
 
+logging:
+  # Minimum severity written to stdout as structured JSON lines.
+  # Must be one of the following; default is info.
+  #   debug: everything, including verbose upstream and health-check details
+  #   info:  startup, shutdown, and normal request log lines
+  #   warn:  warnings and errors only (no per-request info lines)
+  #   error: errors only
+  # Overridden by the LOG_LEVEL environment variable when set and non-empty.
+  level: info
+
 # Upstream Newznab indexers. Names must be unique and non-empty. Each enabled
 # indexer MUST have a matching entry with a non-empty `apiKey` in the secrets
 # file (matched by `name`); disabled indexers may omit one. Unmatched secret

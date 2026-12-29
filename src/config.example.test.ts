@@ -34,6 +34,7 @@ test("config.example.yaml and secrets.example.yaml load through the config loade
   expect(config.aggregator.defaultCats).toBe(DEFAULT_CATS);
   // Example config includes a global proxy placeholder with credentials.
   expect(config.aggregator.proxyUrl).toBeUndefined();
+  expect(config.logLevel).toBe("info");
 
   expect(config.auth.apiKeys).toHaveLength(2);
   expect(config.auth.apiKeys.every((key) => key.trim().length > 0)).toBe(true);
@@ -75,6 +76,7 @@ test("config.example.yaml parses as a Kubernetes ConfigMap-compatible document",
   expect(Object.keys(parsed as Record<string, unknown>).sort()).toEqual([
     "aggregator",
     "indexers",
+    "logging",
     "server",
   ]);
 

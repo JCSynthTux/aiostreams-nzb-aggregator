@@ -12,6 +12,7 @@ import {
   validateHost,
   warnIfPublicBaseUrlUnset,
 } from "./config";
+import { createLogger, logRequest, type WritableSink } from "./logger";
 
 const CLIENT_KEY = "client-key-super-secret-1";
 const GRAB_SECRET = "grab-secret-that-is-at-least-32-characters-long";
@@ -153,13 +154,86 @@ test("invalid PORT values fail startup naming PORT without secrets", () => {
 });
 
 test("invalid LOG_LEVEL fails startup naming LOG_LEVEL", () => {
-  withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) => {
+  withFixture(
+    { config: baseConfig({ logging: { level: "warn" } }), secrets: baseSecrets() },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig({ ...env, LOG_LEVEL: "verbose" }),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+      );
+      expect(error.message).toContain("LOG_LEVEL");
+    },
+  );
+});
+
+test("logging.level config sets log level and non-empty LOG_LEVEL overrides it", () => {
+  const configLevel = withFixture(
+    { config: baseConfig({ logging: { level: "debug" } }), secrets: baseSecrets() },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(configLevel.logLevel).toBe("debug");
+
+  const envOverride = withFixture(
+    { config: baseConfig({ logging: { level: "debug" } }), secrets: baseSecrets() },
+    (env) => loadRuntimeConfig({ ...env, LOG_LEVEL: "error" }),
+  );
+  expect(envOverride.logLevel).toBe("error");
+
+  const emptyEnv = withFixture(
+    { config: baseConfig({ logging: { level: "warn" } }), secrets: baseSecrets() },
+    (env) => loadRuntimeConfig({ ...env, LOG_LEVEL: "" }),
+  );
+  expect(emptyEnv.logLevel).toBe("warn");
+});
+
+test("invalid logging.level fails startup naming the field and allowed values without secrets", () => {
+  withFixture(
+    { config: baseConfig({ logging: { level: "verbose" } }), secrets: baseSecrets() },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig(env),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+      );
+      expect(error.message).toContain("logging.level");
+      for (const allowed of ["debug", "info", "warn", "error"]) {
+        expect(error.message).toContain(allowed);
+      }
+    },
+  );
+  withFixture({ config: baseConfig({ logging: { level: 3 } }), secrets: baseSecrets() }, (env) => {
     const error = expectConfigError(
-      () => loadRuntimeConfig({ ...env, LOG_LEVEL: "verbose" }),
+      () => loadRuntimeConfig(env),
       [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
     );
-    expect(error.message).toContain("LOG_LEVEL");
+    expect(error.message).toContain("logging.level");
   });
+});
+
+test("resolved warn log level from config suppresses info request logs and keeps warnings", () => {
+  let buffer = "";
+  const sink: WritableSink = {
+    write(chunk: string) {
+      buffer += chunk;
+      return true;
+    },
+  };
+  withFixture(
+    { config: baseConfig({ logging: { level: "warn" } }), secrets: baseSecrets() },
+    (env) => {
+      const config = loadRuntimeConfig(env);
+      expect(config.logLevel).toBe("warn");
+      const logger = createLogger(config.logLevel, sink);
+      logRequest(logger, { method: "GET", path: "/api?t=caps", status: 200, durationMs: 1 });
+      logger.warn("warning event", { detail: "x" });
+    },
+  );
+  const lines = buffer
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(lines).toHaveLength(1);
+  expect(lines[0].level).toBe("warn");
+  expect(lines[0].msg).toBe("warning event");
 });
 
 test("publicBaseUrl unset logs startup warning and helper warns", () => {

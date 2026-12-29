@@ -11,14 +11,20 @@ Both files are mandatory and validated once at startup. Editing a mounted file h
 
 ## Environment variables
 
-| Variable       | Default                                                                        | Description                                                                      |
-| -------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
-| `CONFIG_PATH`  | `./config.yaml` for local runs; the container image sets `/config/config.yaml` | Path to the config YAML file.                                                    |
-| `SECRETS_PATH` | `/secrets/secrets.yaml`                                                        | Path to the secrets YAML file.                                                   |
-| `PORT`         | `server.port` (8080)                                                           | Overrides `server.port`. Must be an integer from 1 to 65535.                     |
-| `LOG_LEVEL`    | `info`                                                                         | One of `debug`, `info`, `warn`, `error`. Filters structured JSON logs on stdout. |
+| Variable       | Default                                                                        | Description                                                         |
+| -------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| `CONFIG_PATH`  | `./config.yaml` for local runs; the container image sets `/config/config.yaml` | Path to the config YAML file.                                       |
+| `SECRETS_PATH` | `/secrets/secrets.yaml`                                                        | Path to the secrets YAML file.                                      |
+| `PORT`         | `server.port` (8080)                                                           | Overrides `server.port`. Must be an integer from 1 to 65535.        |
+| `LOG_LEVEL`    | `logging.level` (`info`)                                                       | Overrides `logging.level`. One of `debug`, `info`, `warn`, `error`. |
 
-An empty `CONFIG_PATH`/`SECRETS_PATH` is treated as unset. An invalid `PORT` or `LOG_LEVEL` aborts startup.
+An empty `CONFIG_PATH`/`SECRETS_PATH`/`LOG_LEVEL` is treated as unset. An invalid `PORT`, `logging.level`, or `LOG_LEVEL` aborts startup.
+
+## `logging`
+
+| Field   | Type                                | Default | Meaning                                                                                                  |
+| ------- | ----------------------------------- | ------- | -------------------------------------------------------------------------------------------------------- |
+| `level` | `debug`, `info`, `warn`, or `error` | `info`  | Minimum severity written to stdout as structured JSON. Overridden by `LOG_LEVEL` when set and non-empty. |
 
 ## `server`
 
@@ -97,7 +103,7 @@ The process exits non-zero **before binding any port** when any of the following
 - A configured enabled indexer has no matching non-empty `apiKey` in secrets.
 - `auth.apiKeys` is empty or contains a blank key.
 - `grabSecret` is missing, empty, or shorter than 32 characters (no ephemeral secret is generated).
-- `PORT` is not an integer from 1 to 65535, or `LOG_LEVEL` is not `debug|info|warn|error`.
+- `PORT` is not an integer from 1 to 65535, or `logging.level`/`LOG_LEVEL` is not `debug|info|warn|error`.
 
 ## Default category behaviour
 
@@ -161,3 +167,5 @@ An upstream enclosure URL is accepted only if it resolves to an absolute `http`/
 ## Logging
 
 One JSON object per line on stdout with `ts`, `level`, `msg`, plus `method`, `path`, `status`, `duration_ms` for requests. `path` retains only the URL path and allowlisted query parameters `t`, `limit`, and `offset`; all other query parameters (including `apikey`, `guid`, and `q`) and all headers are dropped. Upstream failures log indexer name and reason without full upstream URLs or credentials.
+
+The minimum emitted severity is `logging.level` (default `info`), overridden by a non-empty `LOG_LEVEL` environment variable. Lower-severity log lines are suppressed.

@@ -37,6 +37,7 @@ Notes:
 - `--read-only` works because the service writes no files. If your runtime requires a writable temp directory, mount a small `tmpfs` at `/tmp`; it is not needed by this service.
 - The image runs as non-root by default; `--user 1000:1000` makes it explicit and matches the Kubernetes manifests.
 - To override the port, change `-e PORT=...` and the published port together.
+- `LOG_LEVEL` overrides `logging.level` from `config.yaml`; when unset or empty, the config value applies (default `info`). Remove `-e LOG_LEVEL=info` from the example command if you want the config file to control the log level.
 - Config and secrets are read once at startup; restart the container after changing them.
 
 ## Kubernetes
