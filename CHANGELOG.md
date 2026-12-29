@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.4.1] - 2026-12-29
+
+### Fixed
+
+- **search:** forward search type t to upstream indexers ([ba927d4](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/ba927d4cca7622a051d5977da26365b31522de10))
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
