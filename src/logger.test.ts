@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { createLogger, type LogLevel, logRequest, redactPath, type WritableSink } from "./logger";
+import {
+  createLogger,
+  type LogLevel,
+  logRequest,
+  redactPath,
+  sanitizeUpstreamDetail,
+  type WritableSink,
+} from "./logger";
 
 function captureSink(): { sink: WritableSink; lines: () => unknown[]; raw: () => string } {
   let buffer = "";
@@ -136,4 +143,21 @@ test("logger keeps JSON valid even with fields containing special characters", (
   expect(lines).toHaveLength(1);
   expect(lines[0].msg).toBe("line\nbreak");
   expect(lines[0].text).toBe('quote " and \\ slash');
+});
+
+test("sanitizeUpstreamDetail redacts secrets, URL queries, tokens, and caps length", () => {
+  const secret = "upstream-secret-key-value";
+  const detail = sanitizeUpstreamDetail(
+    `Here https://api.example/api?t=search&apikey=${secret}&q=x apikey=${secret} Bearer abc.def.ghi ${"a".repeat(40)} \u0000 tail`,
+    [secret],
+  );
+  expect(detail).not.toContain(secret);
+  expect(detail).not.toContain("?t=");
+  expect(detail).not.toContain("apikey");
+  expect(detail).not.toContain("abc.def.ghi");
+  expect(detail).not.toContain("a".repeat(40));
+  expect(detail).not.toContain("\u0000");
+  expect(detail).toContain("[REDACTED]");
+  expect(detail.length).toBeLessThanOrEqual(120);
+  expect(sanitizeUpstreamDetail("word ".repeat(100), [], 200).length).toBe(200);
 });

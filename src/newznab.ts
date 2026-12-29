@@ -1,6 +1,6 @@
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { ResolvedIndexer } from "./config";
-import { sameOrigin } from "./upstream-client";
+import { isTrustedUpstreamUrl } from "./upstream-client";
 
 export const NEWZNAB_NAMESPACE = "http://www.newznab.com/DTD/2010/feeds/attributes/";
 
@@ -8,12 +8,15 @@ export interface InvalidResponseOptions {
   code?: string;
   description?: string;
   bodyBytes?: number;
+  /** True when the response was a Newznab `<error>` document. */
+  newznabError?: boolean;
 }
 
 export class InvalidResponseError extends Error {
   readonly code: string;
   readonly description: string;
   readonly bodyBytes?: number;
+  readonly newznabError: boolean;
 
   constructor(message = "Malformed upstream XML response", options: InvalidResponseOptions = {}) {
     super(message);
@@ -21,6 +24,7 @@ export class InvalidResponseError extends Error {
     this.code = options.code ?? "parse_error";
     this.description = options.description ?? message;
     this.bodyBytes = options.bodyBytes;
+    this.newznabError = options.newznabError ?? false;
   }
 }
 
@@ -349,6 +353,21 @@ function parseEnclosure(value: unknown): ParsedEnclosure | undefined {
   return { url, type, length };
 }
 
+function findItemAttrs(rawItem: Record<string, unknown>): unknown {
+  if (rawItem["newznab:attr"] !== undefined) {
+    return rawItem["newznab:attr"];
+  }
+  if (rawItem.attr !== undefined) {
+    return rawItem.attr;
+  }
+  for (const [key, value] of Object.entries(rawItem)) {
+    if (key.endsWith(":attr")) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
 function parseAttrs(value: unknown): ParsedAttr[] {
   const entries = Array.isArray(value) ? value : value === undefined ? [] : [value];
   const attrs: ParsedAttr[] = [];
@@ -371,14 +390,22 @@ export function parseUpstreamRss(xmlText: string): ParsedItem[] {
     throw new InvalidResponseError("Empty upstream XML response", { code: "empty_response" });
   }
 
-  const validation = XMLValidator.validate(xmlText);
+  // Tolerate a UTF-8 BOM and whitespace before the XML declaration (common
+  // when PHP emits a stray newline before `<?xml`). The XML declaration is
+  // only valid at the very start of the document.
+  const normalized = xmlText.replace(/^\uFEFF?[\s\uFEFF]*/u, "");
+  if (normalized.length === 0) {
+    throw new InvalidResponseError("Empty upstream XML response", { code: "empty_response" });
+  }
+
+  const validation = XMLValidator.validate(normalized);
   if (validation !== true) {
     throw new InvalidResponseError("Upstream XML is malformed", { code: "invalid_xml" });
   }
 
   let parsed: unknown;
   try {
-    parsed = upstreamParser.parse(xmlText);
+    parsed = upstreamParser.parse(normalized);
   } catch {
     throw new InvalidResponseError("Upstream XML is malformed", { code: "invalid_xml" });
   }
@@ -390,6 +417,7 @@ export function parseUpstreamRss(xmlText: string): ParsedItem[] {
     throw new InvalidResponseError(`Upstream returned Newznab error ${code}: ${description}`, {
       code,
       description,
+      newznabError: true,
     });
   }
 
@@ -428,7 +456,7 @@ export function parseUpstreamRss(xmlText: string): ParsedItem[] {
       pubDate: textOf(rawItem.pubDate),
       size: textOf(rawItem.size),
       enclosure: parseEnclosure(rawItem.enclosure),
-      attrs: parseAttrs(rawItem["newznab:attr"]),
+      attrs: parseAttrs(findItemAttrs(rawItem)),
     };
     items.push(item);
   }
@@ -475,20 +503,29 @@ function nonEmpty(value: string | undefined): string | undefined {
   return value.trim().length > 0 ? value : undefined;
 }
 
-export function mapItem(parsed: ParsedItem, options: MapItemOptions): MappedItem | null {
+export type MapItemDropReason =
+  "missing_enclosure" | "malformed_enclosure" | "scheme" | "host" | "signing" | "url_too_long";
+
+export interface MapItemOutcome {
+  item: MappedItem | null;
+  dropReason?: MapItemDropReason;
+  enclosureHost?: string;
+}
+
+export function mapItemWithOutcome(parsed: ParsedItem, options: MapItemOptions): MapItemOutcome {
   const { indexer, grabUrlBuilder } = options;
   const rawEnclosureUrl = parsed.enclosure?.url;
   if (rawEnclosureUrl === undefined || rawEnclosureUrl.trim().length === 0) {
-    return null;
+    return { item: null, dropReason: "missing_enclosure" };
   }
   const candidateEnclosureUrl = rawEnclosureUrl.trim();
   if (/\s/u.test(candidateEnclosureUrl)) {
-    return null;
+    return { item: null, dropReason: "malformed_enclosure" };
   }
   for (const character of candidateEnclosureUrl) {
     const codePoint = character.codePointAt(0);
     if (codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f)) {
-      return null;
+      return { item: null, dropReason: "malformed_enclosure" };
     }
   }
 
@@ -496,14 +533,14 @@ export function mapItem(parsed: ParsedItem, options: MapItemOptions): MappedItem
   try {
     resolved = new URL(candidateEnclosureUrl, `${indexer.url}/`);
   } catch {
-    return null;
+    return { item: null, dropReason: "malformed_enclosure" };
   }
   if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
-    return null;
+    return { item: null, dropReason: "scheme", enclosureHost: resolved.hostname.toLowerCase() };
   }
   const configuredOrigin = new URL(indexer.url);
-  if (!sameOrigin(resolved, configuredOrigin)) {
-    return null;
+  if (!isTrustedUpstreamUrl(resolved, configuredOrigin, indexer.grabHosts ?? [])) {
+    return { item: null, dropReason: "host", enclosureHost: resolved.hostname.toLowerCase() };
   }
 
   const cleaned = new URL(resolved.href);
@@ -517,13 +554,13 @@ export function mapItem(parsed: ParsedItem, options: MapItemOptions): MappedItem
   try {
     signedUrl = grabUrlBuilder({ indexer, url: cleanedUrl });
   } catch {
-    return null;
+    return { item: null, dropReason: "signing" };
   }
   if (typeof signedUrl !== "string" || signedUrl.length === 0) {
-    return null;
+    return { item: null, dropReason: "signing" };
   }
   if (signedUrl.length > 2048) {
-    return null;
+    return { item: null, dropReason: "url_too_long" };
   }
 
   const attrs = (parsed.attrs ?? [])
@@ -544,19 +581,25 @@ export function mapItem(parsed: ParsedItem, options: MapItemOptions): MappedItem
   const guid = upstreamGuid.length > 0 ? upstreamGuid : cleanedUrl;
 
   return {
-    title: parsed.title,
-    guid,
-    comments: parsed.comments,
-    pubDate: parsed.pubDate,
-    size: sizeText,
-    enclosureUrl: signedUrl,
-    enclosureType,
-    enclosureLength,
-    attrs,
-    sourceIndexerName: indexer.name,
-    indexerPriority: indexer.priority,
-    upstreamGuid,
-    upstreamUrl: cleanedUrl,
-    sizeBytes,
+    item: {
+      title: parsed.title,
+      guid,
+      comments: parsed.comments,
+      pubDate: parsed.pubDate,
+      size: sizeText,
+      enclosureUrl: signedUrl,
+      enclosureType,
+      enclosureLength,
+      attrs,
+      sourceIndexerName: indexer.name,
+      indexerPriority: indexer.priority,
+      upstreamGuid,
+      upstreamUrl: cleanedUrl,
+      sizeBytes,
+    },
   };
+}
+
+export function mapItem(parsed: ParsedItem, options: MapItemOptions): MappedItem | null {
+  return mapItemWithOutcome(parsed, options).item;
 }

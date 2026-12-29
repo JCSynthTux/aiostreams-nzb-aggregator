@@ -64,6 +64,42 @@ export function redactPath(pathWithQuery: string): string {
   return query.length > 0 ? `${path}?${query}` : path;
 }
 
+const ACCESS_TOKEN_PATTERN = /[A-Za-z0-9_-]{24,}/gu;
+const URL_QUERY_PATTERN = /(https?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/giu;
+const SENSITIVE_PARAM_PATTERN =
+  /(?:\b(?:apikey|api_key|api-key|rsstoken|token|key|password|passwd|secret|cookie|proxy|r)=)[^\s&"'<>]*/giu;
+
+/**
+ * Sanitize an upstream error detail or response body preview for logging:
+ * strip control characters, redact configured secrets, drop URL query
+ * strings, redact credential-like query parameters, bearer tokens, and long
+ * opaque tokens, then cap the result at 120 characters.
+ */
+export function sanitizeUpstreamDetail(
+  input: string,
+  secrets: readonly string[] = [],
+  maxLength = 120,
+): string {
+  let text = input.slice(0, 1024);
+  for (const secret of secrets) {
+    if (typeof secret === "string" && secret.length > 0) {
+      text = text.split(secret).join("[REDACTED]");
+    }
+  }
+  for (const character of text) {
+    const codePoint = character.codePointAt(0);
+    if (codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f)) {
+      text = text.replaceAll(character, " ");
+    }
+  }
+  text = text
+    .replace(URL_QUERY_PATTERN, "$1?[REDACTED]")
+    .replace(SENSITIVE_PARAM_PATTERN, "[REDACTED]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/giu, "Bearer [REDACTED]")
+    .replace(ACCESS_TOKEN_PATTERN, "[REDACTED]");
+  return text.replace(/\s+/gu, " ").trim().slice(0, maxLength);
+}
+
 function sanitizeValue(value: unknown, stack: Set<object>): unknown {
   if (value === null) {
     return null;

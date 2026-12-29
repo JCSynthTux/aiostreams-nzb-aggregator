@@ -47,6 +47,8 @@ function makeIndexer(url: string, overrides: Partial<ResolvedIndexer> = {}): Res
     priority: 100,
     catMode: "passthrough",
     catMap: undefined,
+    grabHosts: [],
+    maxUpstreamLimit: 1000,
     apiKey: UPSTREAM_KEY,
     ...overrides,
   };

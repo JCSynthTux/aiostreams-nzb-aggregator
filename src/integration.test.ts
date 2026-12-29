@@ -127,6 +127,8 @@ function createHarness(): Harness {
     priority: 10,
     catMode: "passthrough",
     catMap: undefined,
+    grabHosts: [],
+    maxUpstreamLimit: 500,
     apiKey: ALPHA_KEY,
   };
   const betaIndexer: ResolvedIndexer = {
@@ -140,6 +142,8 @@ function createHarness(): Harness {
     priority: 20,
     catMode: "passthrough",
     catMap: undefined,
+    grabHosts: [],
+    maxUpstreamLimit: 500,
     apiKey: BETA_KEY,
   };
   const config: RuntimeConfig = {
@@ -712,9 +716,7 @@ test("auth failures, unknown search types, and foreign-origin enclosure drops be
     expect(parsed.response["@_total"]).toBe("2");
 
     const metricsBody = await (await harness.app.request("/metrics")).text();
-    expect(metricsBody).toContain(
-      'aggregator_indexer_errors_total{indexer="alpha",reason="invalid_response"} 1',
-    );
+    expect(metricsBody).not.toContain('aggregator_indexer_errors_total{indexer="alpha"');
     expect(metricsBody).toContain('aggregator_search_results_total{indexer="alpha"} 2');
   } finally {
     await harness.cleanup();
@@ -870,9 +872,7 @@ test("metrics endpoint reflects searches, per-indexer requests/status, grabs, er
     expect(body).toContain(
       'aggregator_indexer_errors_total{indexer="beta",reason="http_status"} 2',
     );
-    expect(body).toContain(
-      'aggregator_indexer_errors_total{indexer="alpha",reason="invalid_response"} 1',
-    );
+    expect(body).not.toContain('aggregator_indexer_errors_total{indexer="alpha"');
     expect(body).toContain('aggregator_grabs_total{indexer="alpha"} 1');
     expect(body).toContain('aggregator_grab_duration_seconds_count{indexer="alpha"} 1');
     expect(body).toContain('aggregator_indexer_request_duration_seconds_count{indexer="alpha"} 3');

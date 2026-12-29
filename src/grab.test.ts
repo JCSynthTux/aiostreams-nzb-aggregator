@@ -44,6 +44,8 @@ function makeIndexer(url: string, overrides: Partial<ResolvedIndexer> = {}): Res
     priority: 100,
     catMode: "passthrough",
     catMap: undefined,
+    grabHosts: [],
+    maxUpstreamLimit: 1000,
     apiKey: UPSTREAM_KEY,
     ...overrides,
   };
@@ -335,6 +337,89 @@ test("signTarget rejects non-HTTP and foreign-origin targets", () => {
   expect(() => service.signTarget({ indexer, url: "https://evil.example/nzb" })).toThrow(
     GrabTokenError,
   );
+});
+
+test("grabHosts allows signing, verifying, and fetching grab targets on configured hosts", async () => {
+  const received: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      received.push(req.url);
+      return new Response("ALT-NZB", {
+        status: 200,
+        headers: { "Content-Type": "application/x-nzb" },
+      });
+    },
+  });
+  try {
+    const origin = `http://127.0.0.1:${server.port}`;
+    const targetUrl = `http://localhost:${server.port}/nzb/alt`;
+    const strictIndexer = makeIndexer(origin);
+    const strict = createHarness(makeConfig(strictIndexer));
+    expect(() => strict.service.signTarget({ indexer: strictIndexer, url: targetUrl })).toThrow(
+      GrabTokenError,
+    );
+
+    const indexer = makeIndexer(origin, { grabHosts: ["localhost"] });
+    const harness = createHarness(makeConfig(indexer));
+    const token = harness.service.signTarget({ indexer, url: targetUrl });
+    const verified = harness.service.verifyToken(token);
+    expect(verified).not.toBeInstanceOf(GrabTokenError);
+    if (!(verified instanceof GrabTokenError)) {
+      expect(verified.url.hostname).toBe("localhost");
+    }
+    const result = await harness.service.handleGrab(token);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(await readBodyText(result.body)).toBe("ALT-NZB");
+    }
+    expect(received).toHaveLength(1);
+    expect(new URL(received[0]).hostname).toBe("localhost");
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("grab failure warnings include sanitized diagnostics and detail", async () => {
+  const htmlBody =
+    "<html><body>upstream failure apikey=upstream-secret-key https://alpha.example/get?t=get&apikey=upstream-secret-key</body></html>";
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      return new Response(htmlBody, {
+        status: 503,
+        headers: { "Content-Type": "text/html" },
+      });
+    },
+  });
+  try {
+    const origin = `http://127.0.0.1:${server.port}`;
+    const indexer = makeIndexer(origin);
+    const harness = createHarness(makeConfig(indexer));
+    const token = harness.service.signTarget({ indexer, url: `${origin}/nzb/1` });
+    const result = await harness.service.handleGrab(token);
+    expect(result.ok).toBe(false);
+    const lines = harness
+      .rawLogs()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const warning = lines.find((line) => line.msg === "grab failed");
+    expect(warning).toBeDefined();
+    expect(warning?.indexer).toBe("alpha");
+    expect(warning?.reason).toBe("http_status");
+    expect(warning?.status).toBe(503);
+    expect(warning?.contentType).toBe("text/html");
+    expect(typeof warning?.bodyBytes).toBe("number");
+    expect(typeof warning?.elapsedMs).toBe("number");
+    expect(String(warning?.detail)).toContain("HTTP 503");
+    const logs = harness.rawLogs();
+    expect(logs).not.toContain(UPSTREAM_KEY);
+    expect(logs).not.toContain("?t=get");
+    expect(logs).not.toContain("apikey");
+  } finally {
+    server.stop(true);
+  }
 });
 
 test("missing guid returns HTTP 400 Newznab error code 200", async () => {
@@ -636,6 +721,52 @@ test("cross-origin redirect is rejected with HTTP 500 code 900, no apikey leak, 
   } finally {
     alpha.stop(true);
     foreign.stop(true);
+  }
+});
+
+test("redirect to a configured grabHost is followed with apikey re-injected", async () => {
+  const downloads: string[] = [];
+  const download = Bun.serve({
+    port: 0,
+    fetch(req) {
+      downloads.push(req.url);
+      return new Response("GRABHOST-NZB", { status: 200 });
+    },
+  });
+  const alpha = Bun.serve({
+    port: 0,
+    fetch() {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: `http://127.0.0.1:${download.port}/nzb/alt.nzb` },
+      });
+    },
+  });
+  try {
+    const origin = `http://127.0.0.1:${alpha.port}`;
+    const strictIndexer = makeIndexer(origin);
+    const strict = createHarness(makeConfig(strictIndexer));
+    const strictToken = strict.service.signTarget({
+      indexer: strictIndexer,
+      url: `${origin}/start`,
+    });
+    const rejected = await strict.service.handleGrab(strictToken);
+    expect(rejected.ok).toBe(false);
+    expect(downloads).toHaveLength(0);
+
+    const indexer = makeIndexer(origin, { grabHosts: ["127.0.0.1"] });
+    const harness = createHarness(makeConfig(indexer));
+    const token = harness.service.signTarget({ indexer, url: `${origin}/start` });
+    const result = await harness.service.handleGrab(token);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(await readBodyText(result.body)).toBe("GRABHOST-NZB");
+    }
+    expect(downloads).toHaveLength(1);
+    expect(new URL(downloads[0]).searchParams.get("apikey")).toBe(UPSTREAM_KEY);
+  } finally {
+    alpha.stop(true);
+    download.stop(true);
   }
 });
 

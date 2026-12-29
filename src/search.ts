@@ -1,11 +1,11 @@
 import type { ResolvedIndexer, RuntimeConfig } from "./config";
 import { createGrabService } from "./grab";
-import type { Logger } from "./logger";
+import { type Logger, sanitizeUpstreamDetail } from "./logger";
 import type { AggregatorMetrics } from "./metrics";
 import {
   InvalidResponseError,
   type MappedItem,
-  mapItem,
+  mapItemWithOutcome,
   type ParsedItem,
   parseUpstreamRss,
 } from "./newznab";
@@ -77,23 +77,11 @@ export interface BuildUpstreamQueryOptions {
 
 const FORWARDED_PARAMETERS = ["q", "imdbid", "tmdbid", "tvdbid", "season", "ep", "year"] as const;
 const SEARCH_TYPES = new Set(["movie", "tvsearch", "search"]);
+const AUTH_OR_QUOTA_ERROR_CODES = new Set(["100", "101", "102", "403", "429", "500", "501"]);
 
 function resolveSearchType(t: string | undefined): string {
   const trimmed = t?.trim();
   return trimmed !== undefined && SEARCH_TYPES.has(trimmed) ? trimmed : "search";
-}
-
-function sanitizeLogDetail(input: string): string {
-  let singleLine = "";
-  for (const character of input) {
-    const code = character.codePointAt(0) ?? 0;
-    singleLine += code <= 0x1f || code === 0x7f ? " " : character;
-  }
-  const redacted = singleLine
-    .trim()
-    .replace(/\?[^\s"'<>]*/gu, "?[redacted]")
-    .replace(/(apikey|cookie|proxy)=[^\s&"'<>]*/giu, "$1=[redacted]");
-  return redacted.length > 200 ? `${redacted.slice(0, 200)}...` : redacted;
 }
 
 function parseNonNegativeInteger(
@@ -169,7 +157,7 @@ export function buildUpstreamQuery(
 
   for (const key of FORWARDED_PARAMETERS) {
     const value = params[key];
-    if (value !== undefined) {
+    if (value !== undefined && value.length > 0) {
       query.set(key, String(value));
     }
   }
@@ -514,20 +502,26 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
           bodyBytes: responseBodyBytes,
           elapsedMs: elapsedMs(),
         });
-        const logInvalidResponse = (detail?: { code: string; description: string }): void => {
+        const logInvalidResponse = (error: InvalidResponseError, bodyText?: string): void => {
           metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
-          logger.warn("upstream search response invalid", {
+          const secrets = [indexer.apiKey];
+          const description = sanitizeUpstreamDetail(error.description, secrets);
+          const message = sanitizeUpstreamDetail(error.message, secrets);
+          const preview = bodyText === undefined ? "" : sanitizeUpstreamDetail(bodyText, secrets);
+          const detail = error.newznabError
+            ? sanitizeUpstreamDetail(`Newznab error ${error.code}: ${description}`, secrets, 200)
+            : preview.length > 0
+              ? sanitizeUpstreamDetail(`${message}: ${preview}`, secrets, 200)
+              : sanitizeUpstreamDetail(message, secrets, 200);
+          const rejected = error.newznabError && AUTH_OR_QUOTA_ERROR_CODES.has(error.code);
+          logger.warn(rejected ? "upstream rejected request" : "upstream search response invalid", {
             indexer: indexer.name,
             reason: "invalid_response",
             ...responseFields(),
-            ...(detail === undefined
-              ? {}
-              : {
-                  detail: {
-                    code: sanitizeLogDetail(detail.code),
-                    description: sanitizeLogDetail(detail.description),
-                  },
-                }),
+            detail,
+            ...(error.newznabError
+              ? { upstreamCode: error.code, upstreamDescription: description }
+              : {}),
           });
         };
 
@@ -536,7 +530,10 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
           url = buildUpstreamUrl(params, indexer, {
             maxResults: config.aggregator.maxResults,
             defaultCats: config.aggregator.defaultCats,
-            upstreamLimit: pagination.upstreamLimit,
+            upstreamLimit: Math.min(
+              pagination.upstreamLimit,
+              indexer.maxUpstreamLimit ?? config.aggregator.maxResults,
+            ),
           });
         } catch {
           logger.warn("upstream query build failed", {
@@ -560,16 +557,21 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               indexer: indexer.name,
               reason: "invalid_response",
               ...responseFields(),
+              detail: "Upstream response had no body",
             });
             return [];
           }
           if (declaredContentLengthTooLarge(response.headers)) {
             await response.body.cancel().catch(() => {});
+            const rawLength = response.headers.get("content-length");
+            const declared = rawLength === null ? 0 : Number(rawLength);
+            responseBodyBytes = Number.isFinite(declared) && declared > 0 ? declared : 0;
             metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
             logger.warn("upstream search response too large", {
               indexer: indexer.name,
               reason: "invalid_response",
               ...responseFields(),
+              detail: "Upstream response body exceeds size limit",
             });
             return [];
           }
@@ -584,7 +586,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               if (error.bodyBytes !== undefined) {
                 responseBodyBytes = error.bodyBytes;
               }
-              logInvalidResponse({ code: error.code, description: error.description });
+              logInvalidResponse(error);
               return [];
             }
             throw error;
@@ -594,10 +596,16 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             parsed = parseUpstreamRss(xmlText);
           } catch (error) {
             if (error instanceof InvalidResponseError) {
-              logInvalidResponse({ code: error.code, description: error.description });
+              logInvalidResponse(error, xmlText);
               return [];
             }
-            logInvalidResponse({ code: "parse_error", description: "Unexpected parser failure" });
+            logInvalidResponse(
+              new InvalidResponseError("Unexpected parser failure", {
+                code: "parse_error",
+                description: "Unexpected parser failure",
+              }),
+              xmlText,
+            );
             return [];
           }
 
@@ -605,8 +613,10 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
 
           const mapped: MappedItem[] = [];
           let dropped = 0;
+          let hostDropped = 0;
+          let firstEnclosureHost: string | undefined;
           for (const parsedItem of parsed) {
-            const mappedItem = mapItem(parsedItem, {
+            const outcome = mapItemWithOutcome(parsedItem, {
               indexer,
               grabUrlBuilder: ({ indexer: targetIndexer, url: targetUrl }) => {
                 const token = grabService.signTarget({
@@ -616,11 +626,25 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
                 return buildEnclosureUrl(ctx.publicOrigin, ctx.callerKey, token);
               },
             });
-            if (mappedItem === null) {
-              dropped += 1;
+            if (outcome.item === null) {
+              if (outcome.dropReason === "host") {
+                hostDropped += 1;
+                if (firstEnclosureHost === undefined) {
+                  firstEnclosureHost = outcome.enclosureHost;
+                }
+              } else {
+                dropped += 1;
+              }
             } else {
-              mapped.push(mappedItem);
+              mapped.push(outcome.item);
             }
+          }
+          if (hostDropped > 0) {
+            logger.warn("upstream search items dropped", {
+              indexer: indexer.name,
+              droppedItems: hostDropped,
+              firstEnclosureHost: firstEnclosureHost ?? null,
+            });
           }
           if (dropped > 0) {
             for (let count = 0; count < dropped; count += 1) {
@@ -640,19 +664,33 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               indexer: indexer.name,
               reason: "invalid_response",
               ...responseFields(),
+              status: error.status ?? responseStatus,
+              contentType: error.contentType ?? responseContentType,
+              elapsedMs: error.elapsedMs ?? elapsedMs(),
+              detail: sanitizeUpstreamDetail(error.message, [indexer.apiKey]),
             });
           } else if (error instanceof InvalidResponseError) {
-            logInvalidResponse({ code: error.code, description: error.description });
+            logInvalidResponse(error);
           } else if (error instanceof UpstreamError) {
             logger.warn("upstream search failed", {
               indexer: indexer.name,
               reason: error.reason,
+              ...responseFields(),
+              status: error.status ?? responseStatus,
+              contentType: error.contentType ?? responseContentType,
+              elapsedMs: error.durationMs ?? elapsedMs(),
+              detail: sanitizeUpstreamDetail(error.message, [indexer.apiKey]),
             });
           } else {
             metrics.indexerErrorsTotal.inc(indexer.name, "network");
             logger.warn("upstream search failed", {
               indexer: indexer.name,
               reason: "network",
+              ...responseFields(),
+              detail: sanitizeUpstreamDetail(
+                error instanceof Error ? error.message : "Unknown upstream error",
+                [indexer.apiKey],
+              ),
             });
           }
           return [];

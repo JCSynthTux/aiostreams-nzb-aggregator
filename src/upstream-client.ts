@@ -6,26 +6,39 @@ export class UpstreamError extends Error {
   readonly reason: UpstreamErrorReason;
   readonly status?: number;
   readonly indexer?: string;
+  readonly contentType?: string;
+  readonly durationMs?: number;
 
   constructor(
     reason: UpstreamErrorReason,
     message: string,
-    options?: { status?: number; indexer?: string },
+    options?: { status?: number; indexer?: string; contentType?: string; durationMs?: number },
   ) {
     super(message);
     this.name = "UpstreamError";
     this.reason = reason;
     this.status = options?.status;
     this.indexer = options?.indexer;
+    this.contentType = options?.contentType;
+    this.durationMs = options?.durationMs;
   }
 }
 
 export class RedirectError extends Error {
   readonly reason = "invalid_response" as const;
+  readonly status?: number;
+  readonly contentType?: string;
+  readonly elapsedMs?: number;
 
-  constructor(message = "Redirect rejected") {
+  constructor(
+    message = "Redirect rejected",
+    options?: { status?: number; contentType?: string; elapsedMs?: number },
+  ) {
     super(message);
     this.name = "RedirectError";
+    this.status = options?.status;
+    this.contentType = options?.contentType;
+    this.elapsedMs = options?.elapsedMs;
   }
 }
 
@@ -101,6 +114,21 @@ export function sameOrigin(a: URL, b: URL): boolean {
     a.hostname.toLowerCase() === b.hostname.toLowerCase() &&
     effectivePort(a) === effectivePort(b)
   );
+}
+
+export function isTrustedUpstreamUrl(
+  url: URL,
+  configuredOrigin: URL,
+  grabHosts: readonly string[] = [],
+): boolean {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return false;
+  }
+  if (sameOrigin(url, configuredOrigin)) {
+    return true;
+  }
+  const hostname = url.hostname.toLowerCase();
+  return grabHosts.some((host) => host.toLowerCase() === hostname);
 }
 
 export function injectApiKey(url: URL, apiKey: string): URL {
@@ -226,31 +254,39 @@ async function executeFetch(
   const manualRedirect = isManualRedirectAllowed(redirectMode, status);
 
   if (!ok && !manualRedirect) {
+    const headerDurationMs = Date.now() - startTime;
+    const contentType = response.headers.get("content-type") ?? undefined;
     cancelResponseBody(response);
     finish("error", "http_status");
     logger.warn("upstream request failed", {
       indexer: indexer.name,
       reason: "http_status",
       status,
+      contentType: contentType ?? null,
+      elapsedMs: headerDurationMs,
     });
     throw new UpstreamError(
       "http_status",
       `Upstream indexer "${indexer.name}" returned HTTP ${status}`,
-      { indexer: indexer.name, status },
+      { indexer: indexer.name, status, contentType, durationMs: headerDurationMs },
     );
   }
 
   if (ok && response.body === null) {
+    const headerDurationMs = Date.now() - startTime;
+    const contentType = response.headers.get("content-type") ?? undefined;
     finish("error", "invalid_response");
     logger.warn("upstream request failed", {
       indexer: indexer.name,
       reason: "invalid_response",
       status,
+      contentType: contentType ?? null,
+      elapsedMs: headerDurationMs,
     });
     throw new UpstreamError(
       "invalid_response",
       `Upstream indexer "${indexer.name}" returned an empty response body`,
-      { indexer: indexer.name, status },
+      { indexer: indexer.name, status, contentType, durationMs: headerDurationMs },
     );
   }
 
@@ -369,12 +405,20 @@ export async function followRedirectsSafe(
   const maxRedirects = opts.max ?? 3;
   const timeoutMs = opts.timeoutMs ?? indexer.timeoutMs;
 
-  const validateHop = (candidate: URL): void => {
+  const validateHop = (candidate: URL, response?: UpstreamResponse): void => {
+    const context =
+      response === undefined
+        ? undefined
+        : {
+            status: response.status,
+            contentType: response.headers.get("content-type") ?? undefined,
+            elapsedMs: response.durationMs,
+          };
     if (candidate.protocol !== "http:" && candidate.protocol !== "https:") {
-      throw new RedirectError("Non-HTTP(S) redirect target rejected");
+      throw new RedirectError("Non-HTTP(S) redirect target rejected", context);
     }
-    if (!sameOrigin(candidate, configuredOrigin)) {
-      throw new RedirectError("Cross-origin redirect target rejected");
+    if (!isTrustedUpstreamUrl(candidate, configuredOrigin, indexer.grabHosts)) {
+      throw new RedirectError("Cross-origin redirect target rejected", context);
     }
   };
 
@@ -394,20 +438,25 @@ export async function followRedirectsSafe(
       if (response.body) {
         await response.body.cancel().catch(() => {});
       }
+      const context = {
+        status: response.status,
+        contentType: response.headers.get("content-type") ?? undefined,
+        elapsedMs: response.durationMs,
+      };
       if (!location) {
-        throw new RedirectError("Redirect response missing Location header");
+        throw new RedirectError("Redirect response missing Location header", context);
       }
       redirects += 1;
       if (redirects > maxRedirects) {
-        throw new RedirectError("Too many redirects");
+        throw new RedirectError("Too many redirects", context);
       }
       let next: URL;
       try {
         next = new URL(location, current);
       } catch {
-        throw new RedirectError("Invalid redirect location");
+        throw new RedirectError("Invalid redirect location", context);
       }
-      validateHop(next);
+      validateHop(next, response);
       current = next;
       continue;
     }
@@ -419,7 +468,12 @@ export async function followRedirectsSafe(
       throw new UpstreamError(
         "http_status",
         `Upstream indexer "${indexer.name}" returned HTTP ${response.status}`,
-        { indexer: indexer.name, status: response.status },
+        {
+          indexer: indexer.name,
+          status: response.status,
+          contentType: response.headers.get("content-type") ?? undefined,
+          durationMs: response.durationMs,
+        },
       );
     }
 

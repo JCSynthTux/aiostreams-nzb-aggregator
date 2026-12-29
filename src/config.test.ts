@@ -124,6 +124,73 @@ test("defaults are applied when optional settings are omitted", () => {
   expect(alpha.userAgent).toBe(config.aggregator.upstreamUserAgent);
   expect(alpha.proxyUrl).toBeUndefined();
   expect(alpha.catMap).toBeUndefined();
+  expect(alpha.grabHosts).toEqual([]);
+  expect(alpha.maxUpstreamLimit).toBe(1000);
+});
+
+test("per-indexer grabHosts and maxUpstreamLimit are normalized and validated", () => {
+  const config = withFixture(
+    {
+      config: baseConfig({
+        aggregator: { maxResults: 500 },
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            grabHosts: ["Downloads.Alpha.Example", "downloads.alpha.example", "cdn.alpha.example"],
+            maxUpstreamLimit: 100,
+          },
+          { name: "beta", url: "https://beta.example" },
+        ],
+      }),
+      secrets: baseSecrets({
+        indexers: [
+          { name: "alpha", apiKey: UPSTREAM_KEY },
+          { name: "beta", apiKey: "upstream-beta-key" },
+        ],
+      }),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(config.indexers[0].grabHosts).toEqual(["downloads.alpha.example", "cdn.alpha.example"]);
+  expect(config.indexers[0].maxUpstreamLimit).toBe(100);
+  expect(config.indexers[1].grabHosts).toEqual([]);
+  expect(config.indexers[1].maxUpstreamLimit).toBe(500);
+
+  for (const badHost of ["https://cdn.example", "cdn.example:443", "cdn.example/path", "", "a b"]) {
+    withFixture(
+      {
+        config: {
+          indexers: [{ name: "alpha", url: "https://alpha.example", grabHosts: [badHost] }],
+        },
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("grabHosts");
+      },
+    );
+  }
+  for (const badLimit of [0, -1, 1.5, "100"]) {
+    withFixture(
+      {
+        config: {
+          indexers: [{ name: "alpha", url: "https://alpha.example", maxUpstreamLimit: badLimit }],
+        },
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("maxUpstreamLimit");
+      },
+    );
+  }
 });
 
 test("environment variables override port, log level, and file paths", () => {

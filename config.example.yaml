@@ -86,8 +86,8 @@ indexers:
   - name: miatrix-example
     # Absolute http/https base URL of the upstream Newznab API, with no
     # credentials, query, or fragment. Only the origin (scheme, host, port) is
-    # used; upstream enclosure URLs must share this origin or the result is
-    # dropped.
+    # used; upstream enclosure URLs must share this origin or match one of
+    # `grabHosts`, otherwise the item is dropped with a warning.
     url: https://nzb.example.net
     # Path appended to `url` for Newznab queries. Must start with `/` and
     # contain no query, fragment, or whitespace.
@@ -122,6 +122,17 @@ indexers:
     # catMap:
     #   "2000": "2040"   # e.g. map Movies -> Movies/HD for this indexer
     #   "5000": "5030"
+    # Optional exact hostnames trusted for NZB enclosure URLs, grab tokens,
+    # and grab redirects in addition to the origin of `url`. Use this when an
+    # indexer serves NZBs from a separate download host. Entries are bare
+    # hostnames (no scheme, port, or path). Default: [] (only `url` origin).
+    # grabHosts:
+    #   - downloads.example.net
+    # Optional cap on the upstream `limit` sent to this indexer. Must be a
+    # positive integer. Defaults to aggregator.maxResults (clamped to
+    # min(offset + limit, maxResults)). Set this to an indexer's advertised
+    # caps `limits max` (for example 100) when it is lower than maxResults.
+    # maxUpstreamLimit: 100
   # Example 2: an AltHub-like Newznab indexer (placeholder host).
   - name: althub-example
     url: https://api.althub.example.com

@@ -36,6 +36,10 @@ export interface ResolvedIndexer {
   priority: number;
   catMode: CatMode;
   catMap: Record<string, string> | undefined;
+  /** Extra exact hostnames (lowercase) whose enclosure URLs are trusted. */
+  grabHosts: string[];
+  /** Maximum upstream `limit` for this indexer; defaults to aggregator.maxResults. */
+  maxUpstreamLimit: number;
   apiKey: string;
 }
 
@@ -163,6 +167,22 @@ const nonBlankString = z
   .string()
   .refine((value) => value.trim().length > 0, { message: "must be a non-empty string" });
 
+function isValidGrabHost(value: string): boolean {
+  if (value.length === 0 || value.length > 253 || hasWhitespaceOrControl(value)) {
+    return false;
+  }
+  if (value.includes("/") || value.includes(":") || value.includes("@")) {
+    return false;
+  }
+  const labels = value.split(".");
+  const labelPattern = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u;
+  return labels.every((label) => labelPattern.test(label));
+}
+
+const grabHostSchema = z.string().refine(isValidGrabHost, {
+  message: "must be a bare hostname without scheme, port, path, or whitespace",
+});
+
 const catMapSchema = z.record(z.string(), z.string()).superRefine((value, ctx) => {
   for (const [key, mapped] of Object.entries(value)) {
     if (key.trim().length === 0 || mapped.trim().length === 0) {
@@ -186,6 +206,8 @@ const IndexerSchema = z.object({
   priority: z.number().int().default(100),
   catMode: z.enum(["passthrough", "strip"]).default("passthrough"),
   catMap: catMapSchema.optional(),
+  grabHosts: z.array(grabHostSchema).default([]),
+  maxUpstreamLimit: z.number().int().positive().optional(),
 });
 
 const ServerSchema = z.object({
@@ -350,6 +372,8 @@ function resolveIndexer(
     priority: configured.priority,
     catMode: configured.catMode,
     catMap: configured.catMap,
+    grabHosts: Array.from(new Set(configured.grabHosts.map((host) => host.toLowerCase()))),
+    maxUpstreamLimit: configured.maxUpstreamLimit ?? aggregator.maxResults,
     apiKey,
   };
 }

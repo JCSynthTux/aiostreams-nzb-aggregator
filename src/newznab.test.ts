@@ -7,6 +7,7 @@ import {
   InvalidResponseError,
   type MappedItem,
   mapItem,
+  mapItemWithOutcome,
   type ParsedItem,
   parseUpstreamRss,
   rssXml,
@@ -26,6 +27,8 @@ function indexer(overrides: Partial<ResolvedIndexer> = {}): ResolvedIndexer {
     priority: 100,
     catMode: "passthrough",
     catMap: undefined,
+    grabHosts: [],
+    maxUpstreamLimit: 1000,
     apiKey: "upstream-secret-key",
     ...overrides,
   };
@@ -297,6 +300,51 @@ test("empty feed yields zero items", () => {
   expect(parseUpstreamRss("<rss><channel><title>T</title></channel></rss>")).toEqual([]);
 });
 
+test("parseUpstreamRss tolerates a BOM and leading whitespace before the XML declaration", () => {
+  const body = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title><![CDATA[CDATA & <Title>]]></title>
+      <guid>g1</guid>
+      <enclosure url="https://alpha.example/nzb/1" type="application/x-nzb"/>
+      <newznab:attr name="category" value="2040"/>
+    </item>
+  </channel>
+</rss>`;
+  for (const prefix of ["\uFEFF", "  \n\t", "\uFEFF \n"]) {
+    const items = parseUpstreamRss(prefix + body);
+    expect(items).toHaveLength(1);
+    expect(items[0].title).toBe("CDATA & <Title>");
+    expect(items[0].attrs).toEqual([{ name: "category", value: "2040" }]);
+  }
+});
+
+test("parseUpstreamRss accepts unprefixed and alternate-prefix attr elements", () => {
+  const xml = `<rss version="2.0"><channel>
+    <item>
+      <title>Unprefixed</title>
+      <guid>g1</guid>
+      <enclosure url="https://alpha.example/nzb/1" type="application/x-nzb"/>
+      <attr name="category" value="2040"/>
+      <attr name="size" value="5"/>
+    </item>
+    <item>
+      <title>Other Prefix</title>
+      <guid>g2</guid>
+      <enclosure url="https://alpha.example/nzb/2" type="application/x-nzb"/>
+      <nzedb:attr name="category" value="5040" xmlns:nzedb="http://example.invalid/attrs"/>
+    </item>
+  </channel></rss>`;
+  const items = parseUpstreamRss(xml);
+  expect(items).toHaveLength(2);
+  expect(items[0].attrs).toEqual([
+    { name: "category", value: "2040" },
+    { name: "size", value: "5" },
+  ]);
+  expect(items[1].attrs).toEqual([{ name: "category", value: "5040" }]);
+});
+
 test("malformed or non-RSS XML throws InvalidResponseError", () => {
   const badInputs = [
     "",
@@ -325,6 +373,7 @@ test("Newznab error root carries upstream code and description", () => {
   const invalid = caught as InvalidResponseError;
   expect(invalid.code).toBe("200");
   expect(invalid.description).toBe("Missing parameter");
+  expect(invalid.newznabError).toBe(true);
 });
 
 test("parser failures carry parser code and description", () => {
@@ -475,6 +524,35 @@ test("mapItem drops foreign-origin, non-http, missing, and malformed enclosures"
     mapItem({ ...parsedItem(), enclosure: undefined }, { indexer: indexer(), grabUrlBuilder }),
   ).toBeNull();
   expect(calls).toHaveLength(0);
+});
+
+test("mapItem trusts configured grabHosts and reports host drop metadata", () => {
+  const { grabUrlBuilder, calls } = signingBuilder();
+  const allowed = mapItem(
+    parsedItem({
+      enclosure: { url: "https://downloads.alpha.example/nzb/1", type: "application/x-nzb" },
+    }),
+    {
+      indexer: indexer({ grabHosts: ["downloads.alpha.example"] }),
+      grabUrlBuilder,
+    },
+  );
+  expect(allowed).not.toBeNull();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].url).toBe("https://downloads.alpha.example/nzb/1");
+
+  const rejected = mapItemWithOutcome(
+    parsedItem({
+      enclosure: { url: "https://downloads.other.example/nzb/2", type: "application/x-nzb" },
+    }),
+    {
+      indexer: indexer({ grabHosts: ["downloads.alpha.example"] }),
+      grabUrlBuilder,
+    },
+  );
+  expect(rejected.item).toBeNull();
+  expect(rejected.dropReason).toBe("host");
+  expect(rejected.enclosureHost).toBe("downloads.other.example");
 });
 
 test("mapItem accepts same-origin relative enclosure URLs", () => {

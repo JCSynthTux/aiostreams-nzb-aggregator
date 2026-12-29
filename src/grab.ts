@@ -1,12 +1,12 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { ResolvedIndexer, RuntimeConfig } from "./config";
-import type { Logger } from "./logger";
+import { type Logger, sanitizeUpstreamDetail } from "./logger";
 import type { AggregatorMetrics, UpstreamErrorReason } from "./metrics";
 import { errorXml } from "./newznab";
 import {
   followRedirectsSafe,
+  isTrustedUpstreamUrl,
   RedirectError,
-  sameOrigin,
   type UpstreamClient,
   UpstreamError,
 } from "./upstream-client";
@@ -169,7 +169,7 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
     target.hash = "";
 
     const configuredOrigin = new URL(indexer.url);
-    if (!sameOrigin(target, configuredOrigin)) {
+    if (!isTrustedUpstreamUrl(target, configuredOrigin, indexer.grabHosts ?? [])) {
       throw new GrabTokenError("origin", "Grab target origin mismatch");
     }
 
@@ -255,7 +255,7 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
       return new GrabTokenError("indexer", "Grab indexer unavailable");
     }
     const configuredOrigin = new URL(indexer.url);
-    if (!sameOrigin(target, configuredOrigin)) {
+    if (!isTrustedUpstreamUrl(target, configuredOrigin, indexer.grabHosts ?? [])) {
       return new GrabTokenError("origin", "Grab target origin rejected");
     }
 
@@ -303,6 +303,7 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
           contentType: response.headers.get("content-type"),
           bodyBytes: 0,
           elapsedMs: Math.max(0, Date.now() - startedAt),
+          detail: "Upstream grab response had no body",
         });
         return {
           ok: false,
@@ -337,13 +338,32 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
       } else {
         metrics.indexerErrorsTotal.inc(indexer.name, "network");
       }
+      const status =
+        error instanceof UpstreamError || error instanceof RedirectError
+          ? (error.status ?? null)
+          : null;
+      const contentType =
+        error instanceof UpstreamError || error instanceof RedirectError
+          ? (error.contentType ?? null)
+          : null;
+      const elapsedMs =
+        error instanceof UpstreamError
+          ? (error.durationMs ?? Math.max(0, Date.now() - startedAt))
+          : error instanceof RedirectError
+            ? (error.elapsedMs ?? Math.max(0, Date.now() - startedAt))
+            : Math.max(0, Date.now() - startedAt);
+      const detail = sanitizeUpstreamDetail(
+        error instanceof Error ? error.message : "Unknown grab failure",
+        [indexer.apiKey],
+      );
       logger.warn("grab failed", {
         indexer: indexer.name,
         reason,
-        status: error instanceof UpstreamError ? (error.status ?? null) : null,
-        contentType: null,
+        status,
+        contentType,
         bodyBytes: 0,
-        elapsedMs: Math.max(0, Date.now() - startedAt),
+        elapsedMs,
+        detail,
       });
       return {
         ok: false,

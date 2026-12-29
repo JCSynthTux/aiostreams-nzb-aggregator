@@ -79,6 +79,8 @@ function makeIndexer(url: string, overrides: Partial<ResolvedIndexer> = {}): Res
     priority: 100,
     catMode: "passthrough",
     catMap: undefined,
+    grabHosts: [],
+    maxUpstreamLimit: 1000,
     apiKey: "upstream-alpha-key",
     ...overrides,
   };
@@ -295,6 +297,16 @@ test("buildUpstreamQuery applies allowlist, defaults, catMap, strip, extended=1,
   });
   expect(widened.get("limit")).toBe("30");
   expect(widened.get("offset")).toBe("0");
+
+  const emptyParams = buildUpstreamQuery(
+    mapParams({ t: "tvsearch", q: "", season: "", ep: "", limit: "10" }),
+    beta,
+    { maxResults: 1000, defaultCats: DEFAULT_CATS },
+  );
+  expect(emptyParams.get("t")).toBe("tvsearch");
+  expect(emptyParams.has("q")).toBe(false);
+  expect(emptyParams.has("season")).toBe(false);
+  expect(emptyParams.has("ep")).toBe(false);
 });
 
 test("buildUpstreamUrl uses configured origin and apiPath without caller query", () => {
@@ -546,7 +558,10 @@ test("upstream Newznab error root is invalid_response and logs diagnostics witho
     expect(warning?.contentType).toBe("application/xml; charset=utf-8");
     expect(warning?.bodyBytes).toBe(Buffer.byteLength(errorBody));
     expect(typeof warning?.elapsedMs).toBe("number");
-    expect(warning?.detail).toEqual({ code: "200", description: "Missing parameter" });
+    expect(warning?.upstreamCode).toBe("200");
+    expect(warning?.upstreamDescription).toBe("Missing parameter");
+    expect(String(warning?.detail)).toContain("200");
+    expect(String(warning?.detail)).toContain("Missing parameter");
     expect(logs).not.toContain("upstream-alpha-secret");
     expect(logs).not.toContain("caller-secret-key");
     expect(logs).not.toContain("/api?");
@@ -580,14 +595,267 @@ test("malformed upstream XML log carries parser detail and response metadata", a
       .split("\n")
       .map((line) => JSON.parse(line) as Record<string, unknown>);
     const warning = lines.find((line) => line.msg === "upstream search response invalid");
-    expect(warning?.detail).toEqual({
-      code: "invalid_xml",
-      description: "Upstream XML is malformed",
-    });
+    expect(warning?.detail).toBe("Upstream XML is malformed: <rss><channel><item></rss>");
     expect(warning?.status).toBe(200);
     expect(warning?.contentType).toBe("text/xml");
     expect(warning?.bodyBytes).toBe(Buffer.byteLength(garbledBody));
     expect(typeof warning?.elapsedMs).toBe("number");
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("HTML 200 response (Cloudflare challenge) logs sanitized diagnostics without secrets", async () => {
+  const htmlBody =
+    '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>apikey=upstream-alpha-secret&token=abcdefghijklmnopqrstuvwxyz123456 <a href="https://api.althub.co.za/api?t=search&apikey=upstream-alpha-secret">retry</a></body></html>';
+  const server = startServer(
+    () =>
+      new Response(htmlBody, {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }),
+  );
+  try {
+    const indexer = makeIndexer(server.origin, { apiKey: "upstream-alpha-secret" });
+    const harness = createHarness(makeConfig([indexer]));
+    const result = await harness.service.search(
+      mapParams({ t: "search", q: "x", apikey: "caller-secret-key" }),
+      { publicOrigin: "https://nzb.example.com", callerKey: "caller-secret-key" },
+    );
+    expect(result).toEqual({ items: [], offset: 0, total: 0 });
+    expect(
+      harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
+    ).toBe(1);
+    const lines = harness
+      .rawLogs()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const warning = lines.find((line) => line.msg === "upstream search response invalid");
+    expect(warning).toBeDefined();
+    expect(warning?.indexer).toBe("alpha");
+    expect(warning?.reason).toBe("invalid_response");
+    expect(warning?.status).toBe(200);
+    expect(warning?.contentType).toBe("text/html; charset=utf-8");
+    expect(warning?.bodyBytes).toBe(Buffer.byteLength(htmlBody));
+    expect(typeof warning?.elapsedMs).toBe("number");
+    expect(String(warning?.detail)).toContain("Just a moment");
+    expect(String(warning?.detail)).toContain("[REDACTED]");
+    const logs = harness.rawLogs();
+    expect(logs).not.toContain("upstream-alpha-secret");
+    expect(logs).not.toContain("caller-secret-key");
+    expect(logs).not.toContain("abcdefghijklmnopqrstuvwxyz123456");
+    expect(logs).not.toContain("apikey=");
+    expect(logs).not.toContain("token=");
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("Newznab auth and quota error roots log upstream rejected request with code and description", async () => {
+  const cases = [
+    ["100", "Incorrect user credentials", "upstream rejected request"],
+    ["102", "Insufficient privileges", "upstream rejected request"],
+    ["200", "Missing parameter", "upstream search response invalid"],
+  ] as const;
+  for (const [code, description, expectedMessage] of cases) {
+    const errorBody = `<?xml version="1.0" encoding="UTF-8"?>\n<error code="${code}" description="${description}"/>\n`;
+    const server = startServer(
+      () =>
+        new Response(errorBody, {
+          status: 200,
+          headers: { "Content-Type": "text/xml" },
+        }),
+    );
+    try {
+      const harness = createHarness(makeConfig([makeIndexer(server.origin)]));
+      await harness.service.search(mapParams({ t: "search", q: "x" }), {
+        publicOrigin: "https://nzb.example.com",
+        callerKey: CLIENT_KEY,
+      });
+      const lines = harness
+        .rawLogs()
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const warning = lines.find((line) => line.msg === expectedMessage);
+      expect(warning).toBeDefined();
+      expect(warning?.indexer).toBe("alpha");
+      expect(warning?.reason).toBe("invalid_response");
+      expect(warning?.status).toBe(200);
+      expect(warning?.upstreamCode).toBe(code);
+      expect(warning?.upstreamDescription).toBe(description);
+      expect(String(warning?.detail)).toContain(code);
+      expect(String(warning?.detail)).toContain(description);
+      expect(
+        harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
+      ).toBe(1);
+    } finally {
+      server.server.stop(true);
+    }
+  }
+});
+
+test("valid RSS with zero items is a success with zero results", async () => {
+  const emptyFeed = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <title>Upstream</title>
+    <newznab:response offset="0" total="0" />
+  </channel>
+</rss>`;
+  const server = startServer(
+    () => new Response(emptyFeed, { status: 200, headers: { "Content-Type": "text/xml" } }),
+  );
+  try {
+    const harness = createHarness(makeConfig([makeIndexer(server.origin)]));
+    const result = await harness.service.search(mapParams({ t: "search", q: "nothing" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(result).toEqual({ items: [], offset: 0, total: 0 });
+    expect(
+      harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
+    ).toBeUndefined();
+    expect(harness.registry.get("aggregator_indexer_requests_total", ["alpha", "success"])).toBe(1);
+    expect(harness.rawLogs()).not.toContain("invalid_response");
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("alternate-host enclosures are dropped with an aggregated warn unless grabHosts allows them", async () => {
+  const server = startServer((req) => {
+    const origin = new URL(req.url).origin;
+    return new Response(
+      rssFeed(
+        [
+          {
+            title: "Hosted.Elsewhere",
+            guid: "alt-1",
+            size: "10",
+            enclosureUrl: "https://downloads.alpha.example/nzb/alt-1",
+          },
+          {
+            title: "Origin.Item",
+            guid: "orig-1",
+            size: "10",
+            enclosureUrl: `${origin}/nzb/orig-1`,
+          },
+        ],
+        origin,
+      ),
+    );
+  });
+  try {
+    const strict = createHarness(makeConfig([makeIndexer(server.origin)]));
+    const strictResult = await strict.service.search(mapParams({ t: "search", q: "x" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(strictResult.items.map((item) => item.title)).toEqual(["Origin.Item"]);
+    expect(
+      strict.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
+    ).toBeUndefined();
+    const strictLines = strict
+      .rawLogs()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const dropLine = strictLines.find(
+      (line) => line.msg === "upstream search items dropped" && line.droppedItems === 1,
+    );
+    expect(dropLine).toBeDefined();
+    expect(dropLine?.firstEnclosureHost).toBe("downloads.alpha.example");
+    expect(dropLine?.reason).toBeUndefined();
+
+    const allowed = createHarness(
+      makeConfig([makeIndexer(server.origin, { grabHosts: ["downloads.alpha.example"] })]),
+    );
+    const allowedResult = await allowed.service.search(mapParams({ t: "search", q: "x" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(allowedResult.items.map((item) => item.title).sort()).toEqual([
+      "Hosted.Elsewhere",
+      "Origin.Item",
+    ]);
+    const alt = allowedResult.items.find((item) => item.title === "Hosted.Elsewhere");
+    expect(alt).toBeDefined();
+    const token = new URL(String(alt?.enclosureUrl)).searchParams.get("guid") ?? "";
+    const payload = JSON.parse(
+      Buffer.from(token.split(".")[0], "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    expect(payload.url).toBe("https://downloads.alpha.example/nzb/alt-1");
+    const allowedRawLogs = allowed.rawLogs().trim();
+    const allowedLines =
+      allowedRawLogs.length === 0
+        ? []
+        : allowedRawLogs.split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(allowedLines.some((line) => line.msg === "upstream search items dropped")).toBe(false);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("all items dropped for an unreachable enclosure host is a warn, not invalid_response", async () => {
+  const server = startServer((req) => {
+    const origin = new URL(req.url).origin;
+    return new Response(
+      rssFeed(
+        [
+          {
+            title: "Only.Foreign.Host",
+            guid: "alt-1",
+            size: "10",
+            enclosureUrl: "https://downloads.other.example/nzb/alt-1",
+          },
+        ],
+        origin,
+      ),
+    );
+  });
+  try {
+    const harness = createHarness(makeConfig([makeIndexer(server.origin)]));
+    const result = await harness.service.search(mapParams({ t: "search", q: "x" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(result).toEqual({ items: [], offset: 0, total: 0 });
+    expect(
+      harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
+    ).toBeUndefined();
+    expect(harness.rawLogs()).not.toContain("invalid_response");
+    const lines = harness
+      .rawLogs()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const dropLine = lines.find((line) => line.msg === "upstream search items dropped");
+    expect(dropLine?.droppedItems).toBe(1);
+    expect(dropLine?.firstEnclosureHost).toBe("downloads.other.example");
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("per-indexer maxUpstreamLimit caps the upstream limit sent to that indexer", async () => {
+  const server = startServer((req) => {
+    const origin = new URL(req.url).origin;
+    return new Response(
+      rssFeed([{ title: "Item", guid: "g1", size: "10", enclosureUrl: `${origin}/nzb/1` }], origin),
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin, { maxUpstreamLimit: 25 });
+    const harness = createHarness(makeConfig([indexer]));
+    await harness.service.search(mapParams({ t: "search", q: "x", limit: "1000" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    const received = new URL(server.requests[0]);
+    expect(received.searchParams.get("limit")).toBe("25");
+    expect(received.searchParams.get("offset")).toBe("0");
   } finally {
     server.server.stop(true);
   }
@@ -1223,8 +1491,20 @@ test("mapping-time foreign-origin and oversized enclosure URLs are dropped and c
     expect(result.items.map((item) => item.title)).toEqual(["Valid"]);
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
-    ).toBe(2);
+    ).toBe(1);
     expect(harness.registry.get("aggregator_search_results_total", ["alpha"])).toBe(3);
+    const lines = harness
+      .rawLogs()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const dropLine = lines.find(
+      (line) => line.msg === "upstream search items dropped" && line.droppedItems === 1,
+    );
+    expect(dropLine).toBeDefined();
+    expect(dropLine?.indexer).toBe("alpha");
+    expect(dropLine?.firstEnclosureHost).toBe("evil.example");
+    expect(dropLine?.reason).toBeUndefined();
   } finally {
     server.server.stop(true);
   }

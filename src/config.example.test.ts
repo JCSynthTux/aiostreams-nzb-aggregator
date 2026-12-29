@@ -52,6 +52,8 @@ test("config.example.yaml and secrets.example.yaml load through the config loade
     priority: 10,
     catMode: "passthrough",
     proxyUrl: undefined,
+    grabHosts: [],
+    maxUpstreamLimit: 1000,
   });
   expect(miatrix.apiKey).toBe("replace-with-miatrix-example-upstream-api-key");
   expect(althub).toMatchObject({
@@ -63,6 +65,8 @@ test("config.example.yaml and secrets.example.yaml load through the config loade
     priority: 20,
     catMode: "passthrough",
     catMap: { "2000": "2040", "5000": "5030" },
+    grabHosts: [],
+    maxUpstreamLimit: 1000,
   });
   expect(althub.proxyUrl).toContain("proxy.example.com:8080");
   expect(althub.userAgent).toContain("Mozilla/5.0");
