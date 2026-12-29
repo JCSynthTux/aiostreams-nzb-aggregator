@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- **release:** generate changelog from conventional commits ([3c30e47](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/3c30e478c2c7bcbf0e8b825790c65e23f4c80db7))
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
