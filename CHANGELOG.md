@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
+
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- initial Newznab indexer aggregator for AIOStreams ([5d6708f](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/5d6708f0b55b631f693163ff6aeac6308f692920))
+
+### Other
+
+<details>
+<summary>Other changes</summary>
+
+- **release:** add automatic semantic versioning on master ([471d95e](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/471d95ea7e375b7af2ba909333a43410b4cbd46f))
+
+</details>

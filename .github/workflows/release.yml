@@ -43,6 +43,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4"
@@ -110,6 +111,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4"
       - name: Compute prerelease flag
         id: tags
         env:
@@ -120,10 +128,23 @@ jobs:
           else
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Build release notes from CHANGELOG.md
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          bun run scripts/changelog.ts release-notes \
+            --tag "${RELEASE_TAG}" \
+            --repo-url "https://github.com/${{ github.repository }}" \
+            --out release-notes.md
       # v3.1.1 updates an existing release for the tag instead of failing, so
       # re-running a release is idempotent (notes are regenerated on rerun).
+      # The release body is the CHANGELOG.md section for this version, built
+      # from Conventional Commits by the auto-release workflow; GitHub's
+      # auto-generated notes are intentionally not used.
       - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          body_path: release-notes.md
+          append_body: false
           prerelease: ${{ steps.tags.outputs.is_prerelease == 'true' }}
