@@ -45,7 +45,7 @@ The aggregator SHALL expose `aggregator_indexer_requests_total` as a counter lab
 - **THEN** `aggregator_active_upstream_requests{indexer="alpha"}` is at least 1
 
 ### Requirement: Indexer error metrics
-The aggregator SHALL expose `aggregator_indexer_errors_total` as a counter labeled `{indexer,reason}`. `reason` MUST be limited to `timeout`, `network`, `http_status`, or `invalid_response`. Each failed upstream request MUST increment the counter for exactly one matching reason category. Mapping-time item rejection (a foreign-origin enclosure URL or an oversized signed grab URL) MUST also increment `aggregator_indexer_errors_total{indexer,reason="invalid_response"}` for the source indexer.
+The aggregator SHALL expose `aggregator_indexer_errors_total{indexer,reason}` with `reason` limited to `timeout`, `network`, `http_status`, or `invalid_response`. Each failed upstream request MUST increment one matching reason. Oversized signed grab URL rejections MUST increment `invalid_response`. Enclosure-host drops not matching the indexer origin or `grabHosts` MUST NOT increment the counter.
 
 #### Scenario: HTTP status error counted
 - **GIVEN** indexer `alpha` returns HTTP 503 to an upstream request
@@ -53,15 +53,20 @@ The aggregator SHALL expose `aggregator_indexer_errors_total` as a counter label
 - **THEN** `aggregator_indexer_errors_total{indexer="alpha",reason="http_status"}` increases by 1
 
 #### Scenario: Invalid response error counted
-- **GIVEN** indexer `beta` returns unparseable XML
+- **GIVEN** indexer `beta` returns unparseable XML or a Newznab `<error>` document
 - **WHEN** the aggregator classifies the failure
 - **THEN** `aggregator_indexer_errors_total{indexer="beta",reason="invalid_response"}` increases by 1
 - **AND** no `reason` label value outside the four allowed values is emitted
 
 #### Scenario: Rejected mapping item counted as invalid response
-- **GIVEN** indexer `alpha` returns an item whose enclosure URL is on a foreign origin or would produce an oversized signed grab URL
+- **GIVEN** indexer `alpha` returns an item whose enclosure URL would produce an oversized signed grab URL
 - **WHEN** the aggregator drops the item during mapping
 - **THEN** `aggregator_indexer_errors_total{indexer="alpha",reason="invalid_response"}` increases by 1
+
+#### Scenario: Host-rejected mapping item not counted as invalid response
+- **GIVEN** indexer `alpha` has no `grabHosts` and returns an item whose enclosure URL is on an untrusted host
+- **WHEN** the aggregator drops the item during mapping
+- **THEN** `aggregator_indexer_errors_total` is not incremented for `alpha`
 
 ### Requirement: Search metrics
 The aggregator SHALL expose `aggregator_searches_total` as an unlabeled counter, `aggregator_search_duration_seconds` as an unlabeled histogram, and `aggregator_search_results_total` as a counter labeled `{indexer}`. Each accepted client search MUST increment `aggregator_searches_total` once and observe the total search duration; each successful upstream indexer response MUST add its parsed item count to `aggregator_search_results_total{indexer}` before deduplication.

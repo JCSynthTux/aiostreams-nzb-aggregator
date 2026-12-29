@@ -85,7 +85,7 @@ The aggregator SHALL write structured JSON log lines to stdout, one JSON object 
 - **THEN** the request log line is valid JSON with `status` 401 and a numeric `duration_ms`
 
 ### Requirement: Log secret redaction
-Request logs and error logs MUST NOT contain API keys, `grabSecret`, upstream indexer keys, or proxy credentials. Logged paths MUST retain only query parameters `t`, `limit`, and `offset`, dropping all others. Authentication headers such as `X-Api-Key` MUST NOT be logged. Upstream failures MUST log indexer name and classification without full URLs. Invalid upstream response warnings MUST include response diagnostics and parser/Newznab error details as described in the scenarios.
+Logs MUST NOT contain API keys, `grabSecret`, upstream keys, cookies, proxy credentials, or URLs with query strings. Logged paths MUST retain only `t`, `limit`, and `offset`; auth headers MUST NOT be logged. Search and grab failure warnings MUST include `indexer`, `reason`, `status`, `contentType`, `bodyBytes`, `elapsedMs`, and a sanitized `detail`; Newznab `<error>` roots MUST also include `upstreamCode` and `upstreamDescription`.
 
 #### Scenario: Query API key omitted from logged path
 - **GIVEN** a client sends `GET /api?t=caps&apikey=super-secret-client-key`
@@ -109,13 +109,26 @@ Request logs and error logs MUST NOT contain API keys, `grabSecret`, upstream in
 #### Scenario: Invalid upstream response warning includes diagnostics
 - **GIVEN** an upstream indexer returns HTTP 200 with a Newznab `<error code="200" description="Missing parameter"/>` body
 - **WHEN** the aggregator logs the invalid response
-- **THEN** the warning includes `status` 200, `contentType`, `bodyBytes`, `elapsedMs`, and a `detail` with `code` `200` and `description` `Missing parameter`
+- **THEN** the warning includes `status` 200, `contentType`, `bodyBytes`, `elapsedMs`, a `detail` string containing the code and description, `upstreamCode` `200`, and `upstreamDescription` `Missing parameter`
 - **AND** no log line contains the upstream URL query string, `apikey`, cookies, or proxy credentials
 
+#### Scenario: Newznab auth or quota error logs upstream rejected request
+- **GIVEN** an upstream indexer returns HTTP 200 with `<error code="100" description="Incorrect user credentials"/>` or `<error code="102" description="Insufficient privileges"/>`
+- **WHEN** the aggregator logs the failure
+- **THEN** the warning message is `upstream rejected request`
+- **AND** it includes `reason` `invalid_response`, `upstreamCode`, and `upstreamDescription`
+
 #### Scenario: Malformed upstream XML warning includes parser detail
-- **GIVEN** an upstream indexer returns HTTP 200 with malformed XML
+- **GIVEN** an upstream indexer returns HTTP 200 with malformed XML or an HTML page containing an `apikey` value and a URL with a query string
 - **WHEN** the aggregator logs the invalid response
-- **THEN** the warning includes `status`, `contentType`, `bodyBytes`, `elapsedMs`, and a `detail` with a parser `code` and `description`
+- **THEN** the warning includes `status`, `contentType`, `bodyBytes`, `elapsedMs`, and a `detail` string with the parser message and at most the first 120 characters of the sanitized body
+- **AND** the `detail` contains no API keys, tokens, URL query strings, cookies, or proxy credentials
+
+#### Scenario: Grab failure warning includes diagnostics and sanitized detail
+- **GIVEN** an upstream NZB fetch fails with HTTP 503 or a network error
+- **WHEN** the aggregator logs the grab failure
+- **THEN** the warning includes `indexer`, `reason`, `status`, `contentType`, `bodyBytes`, `elapsedMs`, and a sanitized `detail`
+- **AND** no log line contains the upstream key or a URL with a query string
 
 ### Requirement: Log level filtering
 The aggregator SHALL resolve the log level from `logging.level` in the config file (default `info`), and the `LOG_LEVEL` environment variable, when set and non-empty, MUST override it. Accepted values are `debug`, `info`, `warn`, and `error`. Log lines below the configured severity MUST be suppressed. Invalid values in either source MUST fail startup with a clear error.
