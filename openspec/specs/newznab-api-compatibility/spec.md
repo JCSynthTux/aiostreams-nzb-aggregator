@@ -129,7 +129,7 @@ Search requests SHALL interpret `limit` and `offset` as non-negative integers. M
 - **AND** the body is Newznab XML with error code 200
 
 ### Requirement: Search response item field mapping
-Search responses SHALL be Newznab RSS XML with one `<item>` per returned result. Items MUST pass through `title`, `guid`, `comments`, `pubDate`, `enclosure` attributes (`url`, `type`, `length`), and `size` when present in the upstream item, and MUST include `newznab:attr` entries for `usenetdate`, `language`, `subs`, and `poster` when present upstream.
+Search responses SHALL be Newznab RSS XML with one `<item>` per returned result. Items MUST pass through `title`, `guid`, `comments`, `pubDate`, `enclosure` attributes (`url`, `type`, `length`), and `size` when present in the upstream item, MUST include a `<link>` element equal to the item's enclosure grab URL, and MUST include `newznab:attr` entries for `usenetdate`, `language`, `subs`, and `poster` when present upstream.
 
 #### Scenario: Upstream item fields preserved
 - **GIVEN** an upstream indexer returns an item with title, guid, comments, pubDate, size, enclosure, and `usenetdate`, `language`, `subs`, `poster` attributes
@@ -142,6 +142,13 @@ Search responses SHALL be Newznab RSS XML with one `<item>` per returned result.
 - **WHEN** the aggregator returns search results
 - **THEN** the response item is emitted successfully without the missing optional fields
 - **AND** the response remains valid XML
+
+#### Scenario: Each item has a per-item link equal to its enclosure URL
+- **GIVEN** an upstream indexer returns two items with distinct enclosure URLs
+- **WHEN** the aggregator emits search results
+- **THEN** each `<item>` includes a `<link>` element
+- **AND** each `<link>` equals that item's `<enclosure url="...">` value
+- **AND** the two links are distinct
 
 ### Requirement: Search response XML text and guid semantics
 Emitted `guid` elements MUST carry `isPermaLink="true"` when the value is an absolute `http`/`https` URL and `isPermaLink="false"` otherwise. XML-illegal control characters (all except tab, LF, and CR) MUST be stripped from all text content and attribute values.
@@ -188,7 +195,7 @@ Every returned search item SHALL include a `newznab:attr` entry named `sourceInd
 - **AND** the response item includes the aggregator's `sourceIndexerName` attribute
 
 ### Requirement: Enclosure URLs target the aggregator
-Each search result enclosure URL MUST point to the aggregator's own `/api?t=get` endpoint with a signed opaque `guid` and the requesting client's URI-component-encoded `apikey`, never directly to the upstream indexer URL. The enclosure `type` MUST contain the substring `nzb`, defaulting to `application/x-nzb` when the upstream type is missing or lacks `nzb`.
+Each search result enclosure URL MUST point to the aggregator's own `/api?t=get` endpoint with a signed opaque token, carried in both the `guid` and `id` query parameters, and the requesting client's URI-component-encoded `apikey`, never directly to the upstream indexer URL. The enclosure `type` MUST contain the substring `nzb`, defaulting to `application/x-nzb` when the upstream type is missing or lacks `nzb`.
 
 #### Scenario: Enclosure URL rewritten
 - **GIVEN** `server.publicBaseUrl` is `https://nzb.example.com` and the caller authenticated with key `k1`
@@ -202,6 +209,12 @@ Each search result enclosure URL MUST point to the aggregator's own `/api?t=get`
 - **WHEN** the aggregator emits an enclosure URL
 - **THEN** the URL contains `apikey=k%2B1%262`
 - **AND** the raw `&` character is not present inside the `apikey` value
+
+#### Scenario: Enclosure URL carries a stable per-item id token
+- **GIVEN** two results from upstream indexers are returned
+- **WHEN** the aggregator emits their enclosure URLs
+- **THEN** each URL's `id` query parameter equals its `guid` query parameter
+- **AND** the two URLs have different `id` values
 
 #### Scenario: Non-NZB enclosure type normalised
 - **GIVEN** an upstream item has enclosure type `application/octet-stream`
