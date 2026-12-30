@@ -129,7 +129,7 @@ Search requests SHALL interpret `limit` and `offset` as non-negative integers. M
 - **AND** the body is Newznab XML with error code 200
 
 ### Requirement: Search response item field mapping
-Search responses SHALL be Newznab RSS XML with one `<item>` per returned result. Items MUST pass through `title`, `guid`, `comments`, `pubDate`, `enclosure` attributes (`url`, `type`, `length`), and `size` when present in the upstream item, MUST include a `<link>` element equal to the item's enclosure grab URL, and MUST include `newznab:attr` entries for `usenetdate`, `language`, `subs`, and `poster` when present upstream.
+Search responses SHALL be Newznab RSS XML with one `<item>` per result. Items MUST pass through upstream `title`, `guid`, `comments`, `pubDate`, `size`, `enclosure` attributes, and `usenetdate`/`language`/`subs`/`poster` attrs, and include a `<link>` equal to the enclosure grab URL. With language inference enabled and no upstream `language` attr, items MUST include inferred `language`/`subs` and provenance attrs without overriding upstream data.
 
 #### Scenario: Upstream item fields preserved
 - **GIVEN** an upstream indexer returns an item with title, guid, comments, pubDate, size, enclosure, and `usenetdate`, `language`, `subs`, `poster` attributes
@@ -149,6 +149,23 @@ Search responses SHALL be Newznab RSS XML with one `<item>` per returned result.
 - **THEN** each `<item>` includes a `<link>` element
 - **AND** each `<link>` equals that item's `<enclosure url="...">` value
 - **AND** the two links are distinct
+
+#### Scenario: Inferred language attributes emitted when enabled
+- **GIVEN** `aggregator.languageInference.enabled: true` and an upstream item with title `Movie.2024.GERMAN.DL.1080p` and no `language` attribute
+- **WHEN** the aggregator returns the search result
+- **THEN** the item includes `newznab:attr` `language` with value `German,English`
+- **AND** includes `aggregatorLanguageSource` `regex`, `aggregatorLanguageConfidence` `high`, and `aggregatorLanguageMatched` containing the matched marker
+
+#### Scenario: Upstream language attribute not overridden
+- **GIVEN** `aggregator.languageInference.enabled: true` and an upstream item with `language` `French` and a title containing `GERMAN.DL`
+- **WHEN** the aggregator returns the search result
+- **THEN** the item's `language` attribute remains `French`
+- **AND** no inferred `language`, `subs`, or provenance attributes are added
+
+#### Scenario: Inference disabled leaves item attributes unchanged
+- **GIVEN** `aggregator.languageInference.enabled: false` (default)
+- **WHEN** the aggregator returns an item whose title contains language markers and has no upstream `language` attribute
+- **THEN** the item contains no `language`, `subs`, or `aggregatorLanguage*` attributes
 
 ### Requirement: Search response XML text and guid semantics
 Emitted `guid` elements MUST carry `isPermaLink="true"` when the value is an absolute `http`/`https` URL and `isPermaLink="false"` otherwise. XML-illegal control characters (all except tab, LF, and CR) MUST be stripped from all text content and attribute values.
