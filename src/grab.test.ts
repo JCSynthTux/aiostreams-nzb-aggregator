@@ -64,6 +64,7 @@ function makeConfig(
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: "2000,5000",
       dedupAcrossIndexers: false,
+      languageInference: { enabled: false, minConfidence: "high" },
     },
     indexers: [indexer],
     auth: { apiKeys: [CLIENT_KEY] },

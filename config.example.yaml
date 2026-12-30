@@ -75,6 +75,21 @@ aggregator:
   # treated as a duplicate title match in either mode.
   # dedupAcrossIndexers: false
 
+  # Infer audio/subtitle languages from release titles (Sonarr/Radarr-style
+  # marker tables, no LLM) and emit Newznab `language`/`subs` attributes when
+  # the upstream item has no `language` attribute. Default: false (opt-in):
+  # it changes the attributes AIOStreams and other clients see. Upstream
+  # attributes are never overridden. Unmarked titles (including most English
+  # releases) abstain, so keep "unknown allowed" in AIOStreams language filters.
+  languageInference:
+    # Must be a boolean. Default: false.
+    enabled: false
+    # Minimum confidence required to emit inferred attributes:
+    #   high:   only matches after the movie year or TV SxxExx/1x19 anchor
+    #   medium: also emit whole-title scans when no anchor is present
+    # Must be `high` or `medium`. Default: high.
+    minConfidence: high
+
 logging:
   # Minimum severity written to stdout as structured JSON lines.
   # Must be one of the following; default is info.

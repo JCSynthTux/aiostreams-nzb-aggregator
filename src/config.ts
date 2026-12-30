@@ -23,6 +23,13 @@ export class ConfigError extends Error {
 
 export type CatMode = "passthrough" | "strip";
 
+export type LanguageInferenceMinConfidence = "high" | "medium";
+
+export interface LanguageInferenceConfig {
+  enabled: boolean;
+  minConfidence: LanguageInferenceMinConfidence;
+}
+
 export interface ResolvedIndexer {
   name: string;
   /** Origin of the configured upstream base URL, without a trailing slash. */
@@ -57,6 +64,7 @@ export interface RuntimeConfig {
     proxyUrl?: string;
     defaultCats: string;
     dedupAcrossIndexers: boolean;
+    languageInference: LanguageInferenceConfig;
   };
   indexers: ResolvedIndexer[];
   auth: {
@@ -218,6 +226,13 @@ const ServerSchema = z.object({
   name: nonBlankString.default("aiostreams-nzb-aggregator"),
 });
 
+const LanguageInferenceSchema = z.object({
+  enabled: z.boolean({ error: "must be a boolean" }).default(false),
+  minConfidence: z
+    .enum(["high", "medium"], { error: "must be one of high, medium" })
+    .default("high"),
+});
+
 const AggregatorSchema = z.object({
   searchTimeoutMs: z.number().int().positive().default(10000),
   maxResults: z.number().int().positive().default(1000),
@@ -225,6 +240,10 @@ const AggregatorSchema = z.object({
   upstreamUserAgent: nonBlankString.default(DEFAULT_UPSTREAM_USER_AGENT),
   proxyUrl: proxyUrlSchema.optional(),
   dedupAcrossIndexers: z.boolean({ error: "must be a boolean" }).default(false),
+  languageInference: LanguageInferenceSchema.default({
+    enabled: false,
+    minConfidence: "high",
+  }),
 });
 
 const LoggingSchema = z.object({
@@ -466,6 +485,10 @@ export function loadRuntimeConfig(
         : {}),
       defaultCats: DEFAULT_CATS,
       dedupAcrossIndexers: config.aggregator.dedupAcrossIndexers,
+      languageInference: {
+        enabled: config.aggregator.languageInference.enabled,
+        minConfidence: config.aggregator.languageInference.minConfidence,
+      },
     },
     indexers,
     auth: {

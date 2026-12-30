@@ -29,6 +29,32 @@ Every result carries a `newznab:attr` named `sourceIndexerName` set to the confi
 
 Enclosure URLs point back at the aggregator's `/api?t=get`, never directly at an upstream host. AIOStreams fetches the enclosure URL itself, so the NZB is streamed by the aggregator (`Content-Type: application/x-nzb`, `Content-Disposition: attachment`), which uses the resolved indexer's API key, proxy, and User-Agent.
 
+## Language attributes and SEL filters
+
+AIOStreams derives stream languages from the Newznab `language` (audio) and `subs` (subtitles) attributes. Many upstream indexers never emit them, leaving every stream `Unknown`. With `aggregator.languageInference.enabled: true` the aggregator infers languages from release titles (Sonarr/Radarr-style marker tables, no LLM) for items that have no upstream `language` attribute, so AIOStreams language filters can match marked releases:
+
+- Attributes use AIOStreams-normalisable names, for example `English`, `German`, `French`, `Portuguese (Brazil)`, `Latino`, and comma-joined multi-language lists (`German,English`).
+- Upstream `language`/`subs` attributes are never overridden.
+- Unmarked titles — including most unmarked English scene releases — abstain and remain `Unknown`. Because of that, keep "unknown allowed" unless you only want marked releases.
+
+SEL expression examples (`streams` is the stream list):
+
+```text
+// English or unknown (recommended when inference is enabled)
+language(streams, 'English', 'Unknown')
+
+// Require English audio (drops unmarked releases)
+language(streams, 'English')
+
+// Exclude German-audio releases
+!language(streams, 'German')
+
+// Require English subtitles
+subtitle(streams, 'English')
+```
+
+Multiple arguments to `language()`/`subtitle()` are OR-ed. The same unknown handling applies to AIOStreams' built-in included/preferred language filters: `Unknown` is used when a stream has no language metadata, so include/allowed `Unknown` if unmarked releases should survive.
+
 ## Proxy interaction (important)
 
 AIOStreams' own addon proxy (`ADDON_PROXY` / `ADDON_PROXY_CONFIG`) must **not** proxy requests to the aggregator host. This applies especially to NZB grabs (`nzb_grabs`), since the grab URL is the aggregator's own `/api?t=get` enclosure link. The aggregator already proxies upstream indexer traffic itself (`aggregator.proxyUrl` / per-indexer `proxyUrl`), so double-proxying the aggregator is unnecessary and commonly breaks grabs.

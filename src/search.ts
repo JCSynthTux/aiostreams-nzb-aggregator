@@ -1,5 +1,6 @@
 import type { ResolvedIndexer, RuntimeConfig } from "./config";
 import { createGrabService } from "./grab";
+import type { SearchKind } from "./language";
 import { type Logger, sanitizeUpstreamDetail } from "./logger";
 import type { AggregatorMetrics, UpstreamErrorReason } from "./metrics";
 import {
@@ -26,6 +27,8 @@ export interface SearchParams {
   limit?: string | number;
   offset?: string | number;
   extended?: string;
+  /** Media kind for language inference; set by the server route from `t`. */
+  kind?: SearchKind;
 }
 
 export interface SearchContext {
@@ -681,6 +684,11 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
                   url: targetUrl,
                 });
                 return buildEnclosureUrl(ctx.publicOrigin, ctx.callerKey, token);
+              },
+              languageInference: {
+                enabled: config.aggregator.languageInference.enabled,
+                minConfidence: config.aggregator.languageInference.minConfidence,
+                kind: params.kind ?? "auto",
               },
             });
             if (outcome.item === null) {

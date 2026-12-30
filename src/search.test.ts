@@ -99,6 +99,7 @@ function makeConfig(
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
       dedupAcrossIndexers: false,
+      languageInference: { enabled: false, minConfidence: "high" },
       ...aggregatorOverrides,
     },
     indexers,
@@ -1988,6 +1989,145 @@ test("merged pagination slices sorted deduplicated results and reports total and
   } finally {
     alpha.server.stop(true);
     beta.server.stop(true);
+  }
+});
+
+test("search service emits inferred language attrs only when enabled, respecting upstream attrs and kind", async () => {
+  const server = startServer((req) => {
+    const origin = new URL(req.url).origin;
+    return new Response(
+      rssFeed(
+        [
+          {
+            title: "Movie.One.2024.GERMAN.DL.1080p",
+            guid: "g1",
+            enclosureUrl: `${origin}/nzb/1`,
+          },
+          {
+            title: "Movie.Two.2024.German.DL.1080p",
+            guid: "g2",
+            enclosureUrl: `${origin}/nzb/2`,
+            attrs: [{ name: "language", value: "French" }],
+          },
+          {
+            title: "Movie.Three.2024.VOSTFR.1080p",
+            guid: "g3",
+            enclosureUrl: `${origin}/nzb/3`,
+          },
+          {
+            title: "Movie.Four.2024.1080p.BluRay.x264",
+            guid: "g4",
+            enclosureUrl: `${origin}/nzb/4`,
+          },
+        ],
+        origin,
+      ),
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin);
+    const enabled = createHarness(
+      makeConfig([indexer], { languageInference: { enabled: true, minConfidence: "high" } }),
+    );
+    const result = await enabled.service.search(
+      { t: "movie", kind: "movie" },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    const byTitle = new Map(result.items.map((item) => [item.title, item]));
+    const attrsOf = (title: string) =>
+      new Map((byTitle.get(title)?.attrs ?? []).map((attr) => [attr.name, attr.value]));
+
+    const one = attrsOf("Movie.One.2024.GERMAN.DL.1080p");
+    expect(one.get("language")).toBe("German,English");
+    expect(one.get("aggregatorLanguageSource")).toBe("regex");
+    expect(one.get("aggregatorLanguageConfidence")).toBe("high");
+    expect(one.get("aggregatorLanguageMatched")).toBe("GERMAN.DL");
+
+    const two = byTitle.get("Movie.Two.2024.German.DL.1080p");
+    expect(two?.attrs.filter((attr) => attr.name === "language")).toEqual([
+      { name: "language", value: "French" },
+    ]);
+    expect(two?.attrs.some((attr) => attr.name.startsWith("aggregatorLanguage"))).toBe(false);
+    expect(two?.attrs.some((attr) => attr.name === "subs")).toBe(false);
+
+    const three = attrsOf("Movie.Three.2024.VOSTFR.1080p");
+    expect(three.has("language")).toBe(false);
+    expect(three.get("subs")).toBe("French");
+    expect(three.get("aggregatorLanguageConfidence")).toBe("high");
+
+    const four = byTitle.get("Movie.Four.2024.1080p.BluRay.x264");
+    expect(four?.attrs.some((attr) => attr.name === "language" || attr.name === "subs")).toBe(
+      false,
+    );
+    expect(four?.attrs.some((attr) => attr.name.startsWith("aggregatorLanguage"))).toBe(false);
+
+    expect(server.requests.some((request) => request.includes("kind="))).toBe(false);
+  } finally {
+    server.server.stop(true);
+  }
+
+  const kindServer = startServer((req) => {
+    const origin = new URL(req.url).origin;
+    return new Response(
+      rssFeed(
+        [
+          {
+            title: "Show.S01E02.German.DL.1080p",
+            guid: "g-ep",
+            enclosureUrl: `${origin}/nzb/ep`,
+          },
+        ],
+        origin,
+      ),
+    );
+  });
+  try {
+    const indexer = makeIndexer(kindServer.origin);
+    const config = () =>
+      makeConfig([indexer], {
+        languageInference: { enabled: true, minConfidence: "high" },
+      });
+    const tvHarness = createHarness(config());
+    const tvResult = await tvHarness.service.search(
+      { kind: "tv" },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    expect(tvResult.items[0].attrs.find((attr) => attr.name === "language")?.value).toBe(
+      "German,English",
+    );
+
+    const movieHarness = createHarness(config());
+    const movieResult = await movieHarness.service.search(
+      { kind: "movie" },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    expect(movieResult.items[0].attrs.some((attr) => attr.name === "language")).toBe(false);
+
+    const autoHarness = createHarness(config());
+    const autoResult = await autoHarness.service.search(
+      { kind: "auto" },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    expect(autoResult.items[0].attrs.find((attr) => attr.name === "language")?.value).toBe(
+      "German,English",
+    );
+
+    const disabledHarness = createHarness(makeConfig([indexer]));
+    const disabledResult = await disabledHarness.service.search(
+      { kind: "tv" },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    const baselineHarness = createHarness(makeConfig([indexer]));
+    const baselineResult = await baselineHarness.service.search(
+      { kind: "tv" },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    expect(disabledResult.items[0].attrs).toEqual(baselineResult.items[0].attrs);
+    expect(
+      disabledResult.items[0].attrs.some((attr) => attr.name.startsWith("aggregatorLanguage")),
+    ).toBe(false);
+  } finally {
+    kindServer.server.stop(true);
   }
 });
 

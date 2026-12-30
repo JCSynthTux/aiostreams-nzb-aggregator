@@ -35,6 +35,7 @@ test("config.example.yaml and secrets.example.yaml load through the config loade
   // Example config includes a global proxy placeholder with credentials.
   expect(config.aggregator.proxyUrl).toBeUndefined();
   expect(config.aggregator.dedupAcrossIndexers).toBe(false);
+  expect(config.aggregator.languageInference).toEqual({ enabled: false, minConfidence: "high" });
   expect(config.logLevel).toBe("info");
   expect(config.logTitles).toBe(false);
 

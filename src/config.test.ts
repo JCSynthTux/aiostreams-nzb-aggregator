@@ -107,6 +107,7 @@ test("defaults are applied when optional settings are omitted", () => {
   expect(config.aggregator.proxyUrl).toBeUndefined();
   expect(config.aggregator.defaultCats).toBe(DEFAULT_CATS);
   expect(config.aggregator.dedupAcrossIndexers).toBe(false);
+  expect(config.aggregator.languageInference).toEqual({ enabled: false, minConfidence: "high" });
   expect(config.auth.apiKeys).toEqual([CLIENT_KEY]);
   expect(config.grabSecret).toBe(GRAB_SECRET);
   expect(config.logLevel).toBe("info");
@@ -329,6 +330,90 @@ test("invalid aggregator.dedupAcrossIndexers fails startup naming the field with
           [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
         );
         expect(error.message).toContain("aggregator.dedupAcrossIndexers");
+      },
+    );
+  }
+});
+
+test("aggregator.languageInference defaults to disabled/high and accepts enabled/medium", () => {
+  const defaultConfig = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  );
+  expect(defaultConfig.aggregator.languageInference).toEqual({
+    enabled: false,
+    minConfidence: "high",
+  });
+
+  const partialConfig = withFixture(
+    {
+      config: baseConfig({ aggregator: { languageInference: { enabled: true } } }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(partialConfig.aggregator.languageInference).toEqual({
+    enabled: true,
+    minConfidence: "high",
+  });
+
+  const mediumConfig = withFixture(
+    {
+      config: baseConfig({
+        aggregator: { languageInference: { enabled: true, minConfidence: "medium" } },
+      }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(mediumConfig.aggregator.languageInference).toEqual({
+    enabled: true,
+    minConfidence: "medium",
+  });
+});
+
+test("invalid aggregator.languageInference fails startup naming the field without secrets", () => {
+  for (const bad of ["yes", "false", 1, null]) {
+    withFixture(
+      {
+        config: baseConfig({ aggregator: { languageInference: { enabled: bad } } }),
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("aggregator.languageInference.enabled");
+      },
+    );
+  }
+  for (const bad of ["low", "HIGH", 1, null]) {
+    withFixture(
+      {
+        config: baseConfig({ aggregator: { languageInference: { minConfidence: bad } } }),
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("aggregator.languageInference.minConfidence");
+      },
+    );
+  }
+  for (const bad of ["on", 1, []]) {
+    withFixture(
+      {
+        config: baseConfig({ aggregator: { languageInference: bad } }),
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("aggregator.languageInference");
       },
     );
   }

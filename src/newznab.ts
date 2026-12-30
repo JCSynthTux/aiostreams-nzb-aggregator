@@ -1,5 +1,6 @@
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import type { ResolvedIndexer } from "./config";
+import type { LanguageInferenceMinConfidence, ResolvedIndexer } from "./config";
+import { inferLanguages, resolveMediaKind, type SearchKind } from "./language";
 import { isTrustedUpstreamUrl } from "./upstream-client";
 
 export const NEWZNAB_NAMESPACE = "http://www.newznab.com/DTD/2010/feeds/attributes/";
@@ -74,9 +75,16 @@ export interface GrabUrlBuilderInput {
 
 export type GrabUrlBuilder = (input: GrabUrlBuilderInput) => string | null | undefined;
 
+export interface LanguageInferenceMapOptions {
+  enabled: boolean;
+  minConfidence: LanguageInferenceMinConfidence;
+  kind: SearchKind;
+}
+
 export interface MapItemOptions {
   indexer: ResolvedIndexer;
   grabUrlBuilder: GrabUrlBuilder;
+  languageInference?: LanguageInferenceMapOptions;
 }
 
 export interface CapsXmlOptions {
@@ -513,6 +521,46 @@ export interface MapItemOutcome {
   enclosureHost?: string;
 }
 
+/**
+ * Append inferred `language`/`subs` and provenance attributes when inference
+ * is enabled and the upstream item has no `language` attribute. Returns the
+ * original array untouched (no copy) when inference is disabled, upstream
+ * already supplied `language`, or inference abstains / misses `minConfidence`.
+ */
+export function withInferredLanguageAttrs(
+  attrs: ParsedAttr[],
+  title: string,
+  options: LanguageInferenceMapOptions,
+): ParsedAttr[] {
+  if (!options.enabled) {
+    return attrs;
+  }
+  if (attrs.some((attr) => attr.name.toLowerCase() === "language")) {
+    return attrs;
+  }
+  const inferred = inferLanguages(title, resolveMediaKind(options.kind, title));
+  if (inferred.confidence === "none") {
+    return attrs;
+  }
+  if (options.minConfidence === "high" && inferred.confidence !== "high") {
+    return attrs;
+  }
+  if (inferred.audio.length === 0 && inferred.subs.length === 0) {
+    return attrs;
+  }
+  const next = [...attrs];
+  if (inferred.audio.length > 0) {
+    next.push({ name: "language", value: inferred.audio.join(",") });
+  }
+  if (inferred.subs.length > 0) {
+    next.push({ name: "subs", value: inferred.subs.join(",") });
+  }
+  next.push({ name: "aggregatorLanguageSource", value: inferred.source });
+  next.push({ name: "aggregatorLanguageConfidence", value: inferred.confidence });
+  next.push({ name: "aggregatorLanguageMatched", value: inferred.matched.join("|") });
+  return next;
+}
+
 export function mapItemWithOutcome(parsed: ParsedItem, options: MapItemOptions): MapItemOutcome {
   const { indexer, grabUrlBuilder } = options;
   const rawEnclosureUrl = parsed.enclosure?.url;
@@ -564,10 +612,14 @@ export function mapItemWithOutcome(parsed: ParsedItem, options: MapItemOptions):
     return { item: null, dropReason: "url_too_long" };
   }
 
-  const attrs = (parsed.attrs ?? [])
+  const baseAttrs = (parsed.attrs ?? [])
     .filter((attr) => attr.name !== "sourceIndexerName")
     .map((attr) => ({ name: attr.name, value: attr.value }));
-  attrs.push({ name: "sourceIndexerName", value: indexer.name });
+  baseAttrs.push({ name: "sourceIndexerName", value: indexer.name });
+  const attrs =
+    options.languageInference === undefined
+      ? baseAttrs
+      : withInferredLanguageAttrs(baseAttrs, parsed.title, options.languageInference);
 
   const upstreamType = nonEmpty(parsed.enclosure?.type);
   const enclosureType = upstreamType?.toLowerCase().includes("nzb")

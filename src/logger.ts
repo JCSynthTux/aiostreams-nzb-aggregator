@@ -222,6 +222,13 @@ export interface IndexerOutcomeLog {
  * `apikey`, `guid`, headers, or raw titles here unless `logging.logTitles` is
  * enabled by the caller.
  */
+export interface LanguageInferenceLogSummary {
+  inferred: number;
+  high: number;
+  medium: number;
+  abstained: number;
+}
+
 export interface RequestLogContext {
   tvdbid?: string;
   imdbid?: string;
@@ -236,6 +243,7 @@ export interface RequestLogContext {
   total?: number;
   indexer?: string;
   indexers?: Record<string, IndexerOutcomeLog>;
+  languages?: LanguageInferenceLogSummary;
 }
 
 export interface RequestLogInput {

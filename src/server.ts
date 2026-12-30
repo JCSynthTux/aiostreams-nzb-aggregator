@@ -3,7 +3,8 @@ import { createAuthenticator, invalidCredentialsXml } from "./auth";
 import type { RuntimeConfig } from "./config";
 import { validateHost } from "./config";
 import { createGrabService, type GrabService, GrabTokenError } from "./grab";
-import type { Logger, RequestLogContext } from "./logger";
+import type { SearchKind } from "./language";
+import type { LanguageInferenceLogSummary, Logger, RequestLogContext } from "./logger";
 import { hashSearchTitle, logRequest } from "./logger";
 import {
   type AggregatorMetrics,
@@ -166,6 +167,35 @@ function summarizeOutcomes(outcomes: IndexerOutcome[]): NonNullable<RequestLogCo
   return summary;
 }
 
+function searchKindForType(t: string): SearchKind {
+  if (t === "movie") {
+    return "movie";
+  }
+  if (t === "tvsearch") {
+    return "tv";
+  }
+  return "auto";
+}
+
+function summarizeLanguageInference(
+  items: ReadonlyArray<{ attrs: ReadonlyArray<{ name: string; value: string }> }>,
+): LanguageInferenceLogSummary {
+  let high = 0;
+  let medium = 0;
+  for (const item of items) {
+    const confidence = item.attrs.find(
+      (attr) => attr.name === "aggregatorLanguageConfidence",
+    )?.value;
+    if (confidence === "high") {
+      high += 1;
+    } else if (confidence === "medium") {
+      medium += 1;
+    }
+  }
+  const inferred = high + medium;
+  return { inferred, high, medium, abstained: items.length - inferred };
+}
+
 function extractSearchParams(url: URL): SearchParams {
   const params: SearchParams = {};
   for (const key of [
@@ -256,7 +286,9 @@ export function createApp(deps: AppDeps): App {
       populateSearchLogContext(url, logContext, config.logTitles);
       const callerKey = authenticator.extractKey(request) ?? "";
       try {
-        const result = await search.search(extractSearchParams(url), {
+        const params = extractSearchParams(url);
+        params.kind = searchKindForType(t);
+        const result = await search.search(params, {
           publicOrigin,
           callerKey,
           signal: request.signal,
@@ -264,6 +296,7 @@ export function createApp(deps: AppDeps): App {
         logContext.items = result.items.length;
         logContext.total = result.total;
         logContext.indexers = summarizeOutcomes(result.outcomes);
+        logContext.languages = summarizeLanguageInference(result.items);
         const body = rssXml({
           title: config.server.name,
           link: publicOrigin,

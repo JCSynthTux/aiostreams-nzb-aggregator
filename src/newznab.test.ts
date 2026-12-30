@@ -604,3 +604,121 @@ test("mapItem handles missing builder result and builder throwing by dropping it
     }),
   ).toBeNull();
 });
+
+function attrsByName(item: MappedItem): Map<string, string> {
+  return new Map(item.attrs.map((attr) => [attr.name, attr.value]));
+}
+
+test("mapItem language inference disabled leaves attributes byte-identical to no option", () => {
+  const parsed = parsedItem({
+    title: "Movie.2024.GERMAN.DL.1080p",
+    attrs: [{ name: "usenetdate", value: "2024-01-01" }],
+  });
+  const disabled = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+    languageInference: { enabled: false, minConfidence: "high", kind: "movie" },
+  }) as MappedItem;
+  const baseline = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+  }) as MappedItem;
+  expect(disabled.attrs).toEqual(baseline.attrs);
+  const attrs = attrsByName(disabled);
+  expect(attrs.get("language")).toBeUndefined();
+  expect(attrs.get("subs")).toBeUndefined();
+  expect(disabled.attrs.some((attr) => attr.name.startsWith("aggregatorLanguage"))).toBe(false);
+});
+
+test("mapItem emits inferred language, subs, and provenance attrs when enabled and upstream has no language", () => {
+  const item = mapItem(
+    parsedItem({
+      title: "Movie.2024.GERMAN.DL.1080p",
+      attrs: [{ name: "usenetdate", value: "2024-01-01" }],
+    }),
+    {
+      indexer: indexer(),
+      grabUrlBuilder: signingBuilder().grabUrlBuilder,
+      languageInference: { enabled: true, minConfidence: "high", kind: "movie" },
+    },
+  ) as MappedItem;
+  const attrs = attrsByName(item);
+  expect(attrs.get("language")).toBe("German,English");
+  expect(attrs.get("subs")).toBeUndefined();
+  expect(attrs.get("aggregatorLanguageSource")).toBe("regex");
+  expect(attrs.get("aggregatorLanguageConfidence")).toBe("high");
+  expect(attrs.get("aggregatorLanguageMatched")).toBe("GERMAN.DL");
+  expect(attrs.get("usenetdate")).toBe("2024-01-01");
+  expect(attrs.get("sourceIndexerName")).toBe("alpha");
+});
+
+test("mapItem emits subs-only inference without a language attr", () => {
+  const item = mapItem(parsedItem({ title: "Movie.2024.VOSTFR.1080p", attrs: [] }), {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+    languageInference: { enabled: true, minConfidence: "high", kind: "movie" },
+  }) as MappedItem;
+  const attrs = attrsByName(item);
+  expect(attrs.has("language")).toBe(false);
+  expect(attrs.get("subs")).toBe("French");
+  expect(attrs.get("aggregatorLanguageConfidence")).toBe("high");
+  expect(attrs.get("aggregatorLanguageMatched")).toBe("VOSTFR");
+});
+
+test("mapItem never overrides an upstream language attr and adds no inference attrs", () => {
+  const parsed = parsedItem({
+    title: "Movie.2024.GERMAN.DL.1080p",
+    attrs: [
+      { name: "language", value: "French" },
+      { name: "language", value: "Spanish" },
+    ],
+  });
+  const item = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+    languageInference: { enabled: true, minConfidence: "medium", kind: "movie" },
+  }) as MappedItem;
+  expect(item.attrs.filter((attr) => attr.name === "language")).toEqual([
+    { name: "language", value: "French" },
+    { name: "language", value: "Spanish" },
+  ]);
+  expect(attrsByName(item).has("subs")).toBe(false);
+  expect(item.attrs.some((attr) => attr.name.startsWith("aggregatorLanguage"))).toBe(false);
+});
+
+test("mapItem minConfidence gates anchorless medium-confidence matches", () => {
+  const parsed = parsedItem({ title: "Movie.German.DL.1080p", attrs: [] });
+  const high = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+    languageInference: { enabled: true, minConfidence: "high", kind: "movie" },
+  }) as MappedItem;
+  expect(attrsByName(high).get("language")).toBeUndefined();
+  expect(high.attrs.some((attr) => attr.name.startsWith("aggregatorLanguage"))).toBe(false);
+
+  const medium = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+    languageInference: { enabled: true, minConfidence: "medium", kind: "movie" },
+  }) as MappedItem;
+  expect(attrsByName(medium).get("language")).toBe("German,English");
+  expect(attrsByName(medium).get("aggregatorLanguageConfidence")).toBe("medium");
+});
+
+test("mapItem kind auto uses the TV anchor for episode titles and the movie table otherwise", () => {
+  const parsed = parsedItem({ title: "Show.S01E02.German.DL.1080p", attrs: [] });
+  const auto = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+    languageInference: { enabled: true, minConfidence: "high", kind: "auto" },
+  }) as MappedItem;
+  expect(attrsByName(auto).get("language")).toBe("German,English");
+  expect(attrsByName(auto).get("aggregatorLanguageConfidence")).toBe("high");
+
+  const movie = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+    languageInference: { enabled: true, minConfidence: "high", kind: "movie" },
+  }) as MappedItem;
+  expect(attrsByName(movie).get("language")).toBeUndefined();
+});

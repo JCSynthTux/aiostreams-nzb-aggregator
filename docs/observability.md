@@ -70,6 +70,12 @@ Every HTTP request emits one `msg: "request"` line. Core fields (`method`, `path
     "althub": { "status": "success", "items": 40 },
     "miatrix": { "status": "success", "items": 47 },
     "ninjacentral": { "status": "error", "reason": "timeout" }
+  },
+  "languages": {
+    "inferred": 12,
+    "high": 9,
+    "medium": 3,
+    "abstained": 28
   }
 }
 ```
@@ -81,6 +87,7 @@ Every HTTP request emits one `msg: "request"` line. Core fields (`method`, `path
   - `q` — raw URL-decoded title, logged **only** when `logging.logTitles: true` (default `false`).
   - `items` — number of items returned in the RSS response; `total` — merged total in `<newznab:response total>`.
   - `indexers` — compact per-indexer outcome map for enabled indexers that were queried: `{ status: "success", items: N }` on success, or `{ status: "error", reason }` where `reason` is `timeout`, `network`, `http_status`, or `invalid_response`.
+  - `languages` — summary of title-based language inference across the returned items: `inferred` is the number of returned items that received inferred `language`/`subs` attributes, split into `high` and `medium` by confidence; `abstained` is every other returned item (inference disabled, upstream `language` present, no markers, ambiguity, or below `minConfidence`). `inferred + abstained = items`; no titles or language values are logged.
 - **Grab requests** (`t=get`): `indexer` is the resolved indexer name from the signed token. Streamed `bytes` is not logged: the request line is emitted when the response starts, before the NZB body is streamed to the client, so measuring it would require delaying the log line until the body completes.
 - **Caps requests** (`t=caps`): no extra search fields.
 - **Request log level**: `/api` requests log at `info`; `/healthz`, `/readyz`, and `/metrics` requests log at `debug` (so `info` logs stay quiet with health probes and scrapes).

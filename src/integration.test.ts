@@ -115,7 +115,12 @@ interface Harness {
 }
 
 function createHarness(
-  options: { logLevel?: LogLevel; logTitles?: boolean; dedupAcrossIndexers?: boolean } = {},
+  options: {
+    logLevel?: LogLevel;
+    logTitles?: boolean;
+    dedupAcrossIndexers?: boolean;
+    languageInference?: RuntimeConfig["aggregator"]["languageInference"];
+  } = {},
 ): Harness {
   const alpha = startFakeUpstream();
   const beta = startFakeUpstream();
@@ -158,6 +163,7 @@ function createHarness(
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
       dedupAcrossIndexers: options.dedupAcrossIndexers ?? false,
+      languageInference: options.languageInference ?? { enabled: false, minConfidence: "high" },
     },
     indexers: [alphaIndexer, betaIndexer],
     auth: { apiKeys: [CLIENT_KEY] },
@@ -1259,5 +1265,161 @@ test("request logs record search identity and per-indexer outcomes, gating raw t
     expect(rawRequestLog?.qHash).toBe("5451e7723393");
   } finally {
     await rawHarness.cleanup();
+  }
+});
+
+const LANGUAGE_FEED_ITEMS: FeedItem[] = [
+  {
+    title: "Movie.High.2024.GERMAN.DL.1080p",
+    guid: "lang-high",
+    size: "1000",
+  },
+  {
+    title: "Movie.Medium.German.DL.1080p",
+    guid: "lang-medium",
+    size: "1001",
+  },
+  {
+    title: "Movie.Unmarked.2024.1080p.BluRay.x264",
+    guid: "lang-unmarked",
+    size: "1002",
+  },
+  {
+    title: "Movie.Upstream.2024.GERMAN.DL.1080p",
+    guid: "lang-upstream",
+    size: "1003",
+    attrs: [{ name: "language", value: "French" }],
+  },
+];
+
+function languageFeedHandler(origin: string): () => Response {
+  return () =>
+    new Response(rssFeed(LANGUAGE_FEED_ITEMS, origin), {
+      status: 200,
+      headers: { "Content-Type": "application/xml" },
+    });
+}
+
+test("language inference integration: enabled emits attrs and log summary; upstream untouched; disabled emits none", async () => {
+  const enabled = createHarness({
+    logLevel: "info",
+    languageInference: { enabled: true, minConfidence: "medium" },
+  });
+  try {
+    enabled.alpha.setHandler((_request, url) => {
+      if (url.pathname === "/api") {
+        return languageFeedHandler(enabled.alpha.origin)();
+      }
+      return new Response("not found", { status: 404 });
+    });
+    enabled.beta.setHandler(() => new Response("upstream down", { status: 503 }));
+
+    const response = await enabled.app.request(searchPath({ t: "movie", q: "Movie" }));
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+    const parsed = parseRss(xml);
+    expect(parsed.items).toHaveLength(4);
+    const byTitle = new Map(parsed.items.map((item) => [nodeText(item.title), item] as const));
+
+    const high = itemAttrs(byTitle.get("Movie.High.2024.GERMAN.DL.1080p") ?? {});
+    expect(high).toContainEqual({ name: "language", value: "German,English" });
+    expect(high).toContainEqual({ name: "aggregatorLanguageSource", value: "regex" });
+    expect(high).toContainEqual({ name: "aggregatorLanguageConfidence", value: "high" });
+    expect(high).toContainEqual({ name: "aggregatorLanguageMatched", value: "GERMAN.DL" });
+
+    const medium = itemAttrs(byTitle.get("Movie.Medium.German.DL.1080p") ?? {});
+    expect(medium).toContainEqual({ name: "language", value: "German,English" });
+    expect(medium).toContainEqual({ name: "aggregatorLanguageConfidence", value: "medium" });
+
+    const unmarked = itemAttrs(byTitle.get("Movie.Unmarked.2024.1080p.BluRay.x264") ?? {});
+    expect(unmarked.some((attr) => attr.name === "language")).toBe(false);
+    expect(unmarked.some((attr) => attr.name.startsWith("aggregatorLanguage"))).toBe(false);
+
+    const upstream = itemAttrs(byTitle.get("Movie.Upstream.2024.GERMAN.DL.1080p") ?? {});
+    expect(upstream.filter((attr) => attr.name === "language")).toEqual([
+      { name: "language", value: "French" },
+    ]);
+    expect(upstream.some((attr) => attr.name === "subs")).toBe(false);
+    expect(upstream.some((attr) => attr.name.startsWith("aggregatorLanguage"))).toBe(false);
+
+    const logs = enabled.logs();
+    expect(logs).not.toContain("Movie.High");
+    expect(logs).not.toContain(CLIENT_KEY);
+    const searchLog = parseJsonLines(logs).find(
+      (line) =>
+        line.msg === "request" && typeof line.path === "string" && line.path.includes("t=movie"),
+    );
+    expect(searchLog?.languages).toEqual({ inferred: 2, high: 1, medium: 1, abstained: 2 });
+  } finally {
+    await enabled.cleanup();
+  }
+
+  const disabled = createHarness({ logLevel: "info" });
+  try {
+    disabled.alpha.setHandler((_request, url) => {
+      if (url.pathname === "/api") {
+        return languageFeedHandler(disabled.alpha.origin)();
+      }
+      return new Response("not found", { status: 404 });
+    });
+    disabled.beta.setHandler(() => new Response("upstream down", { status: 503 }));
+
+    const response = await disabled.app.request(searchPath({ t: "movie", q: "Movie" }));
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+    expect(xml).not.toContain('name="aggregatorLanguage');
+    const parsed = parseRss(xml);
+    for (const item of parsed.items) {
+      const attrs = itemAttrs(item);
+      if (nodeText(item.title) === "Movie.Upstream.2024.GERMAN.DL.1080p") {
+        expect(attrs.filter((attr) => attr.name === "language")).toEqual([
+          { name: "language", value: "French" },
+        ]);
+      } else {
+        expect(attrs.some((attr) => attr.name === "language" || attr.name === "subs")).toBe(false);
+      }
+    }
+    const searchLog = parseJsonLines(disabled.logs()).find(
+      (line) =>
+        line.msg === "request" && typeof line.path === "string" && line.path.includes("t=movie"),
+    );
+    expect(searchLog?.languages).toEqual({ inferred: 0, high: 0, medium: 0, abstained: 4 });
+  } finally {
+    await disabled.cleanup();
+  }
+});
+
+test("disabled language inference emits no attrs and no provenance even with markers", async () => {
+  // The enabled-path assertions above cover the response shape; this test
+  // pins the default-off invariant directly through the app route.
+  const harness = createHarness({ logLevel: "error" });
+  try {
+    harness.alpha.setHandler((_request, url) => {
+      if (url.pathname === "/api") {
+        return new Response(
+          rssFeed(
+            [
+              {
+                title: "Movie.2024.VOSTFR.1080p",
+                guid: "vostfr",
+                size: "10",
+                enclosureUrl: `${harness.alpha.origin}/nzb/vostfr`,
+              },
+            ],
+            harness.alpha.origin,
+          ),
+          { status: 200, headers: { "Content-Type": "application/xml" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const response = await harness.app.request(searchPath({ t: "movie", q: "Movie" }));
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+    expect(xml).not.toContain('name="language"');
+    expect(xml).not.toContain('name="subs"');
+    expect(xml).not.toContain('name="aggregatorLanguage');
+  } finally {
+    await harness.cleanup();
   }
 });

@@ -149,6 +149,7 @@ function makeConfig(options: ConfigOptions = {}): RuntimeConfig {
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
       dedupAcrossIndexers: false,
+      languageInference: { enabled: false, minConfidence: "high" },
       ...options.aggregator,
     },
     indexers: options.indexers ?? [],
