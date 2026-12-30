@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- **observability:** add Grafana dashboard for aggregator metrics ([9cf3a1a](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/9cf3a1a53891061c3e0ff8e0b775979a6afe89ae))
+
 ## [0.4.3] - 2026-12-29
 
 ### Other
