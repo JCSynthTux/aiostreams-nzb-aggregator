@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- **logging:** log search identity and per-indexer outcomes in request logs ([51f4f68](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/51f4f68d7e77125682f13e6f4238af3ab85ae6d0))
+
 ## [0.5.0] - 2026-12-30
 
 ### Added
