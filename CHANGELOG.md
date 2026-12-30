@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.6.1] - 2026-12-30
+
+### Fixed
+
+- **search:** emit per-item link and make cross-indexer dedup opt-in ([dbb0d07](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/dbb0d0722892ebe1362035eb157cbb9c044064ab))
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
