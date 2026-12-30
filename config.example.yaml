@@ -67,6 +67,14 @@ aggregator:
   # forces a direct connection for that indexer.
   # proxyUrl: ""
 
+  # Collapse the same release across indexers in the aggregator (boolean).
+  # Default: false — deduplicate only within each indexer, keeping one result
+  # per indexer like native AIOStreams indexers do (AIOStreams then dedups
+  # across addons itself). Set to true to keep the previous cross-indexer
+  # merging, where the lowest `priority` indexer wins. Missing sizes are never
+  # treated as a duplicate title match in either mode.
+  # dedupAcrossIndexers: false
+
 logging:
   # Minimum severity written to stdout as structured JSON lines.
   # Must be one of the following; default is info.

@@ -152,10 +152,19 @@ test("rssXml emits Newznab RSS envelope with response after items and guid flags
   expect(responseIndex).toBeGreaterThan(lastItemClose);
   expect(responseIndex).toBeLessThan(channelClose);
 
+  const itemAEnclosureUrl = (itemA as MappedItem).enclosureUrl;
+  const itemBEnclosureUrl = (itemB as MappedItem).enclosureUrl;
+  expect(itemAEnclosureUrl).not.toBe(itemBEnclosureUrl);
+
   const parsed = parser.parse(xml);
   const channel = parsed.rss.channel;
   expect(channel.item).toHaveLength(2);
   expect(channel.item[0].title).toBe("Test.Release.2024.1080p");
+  expect(channel.item[0].link).toBe(itemAEnclosureUrl);
+  expect(channel.item[0].link).toBe(channel.item[0].enclosure["@_url"]);
+  expect(channel.item[1].link).toBe(itemBEnclosureUrl);
+  expect(channel.item[1].link).toBe(channel.item[1].enclosure["@_url"]);
+  expect(channel.item[0].link).not.toBe(channel.item[1].link);
   expect(channel.item[0].comments).toBe("https://alpha.example/comments/1");
   expect(channel.item[0].pubDate).toBe("Mon, 01 Jan 2024 00:00:00 +0000");
   expect(String(channel.item[0].size)).toBe("1073741824");
@@ -204,6 +213,7 @@ test("rssXml strips illegal XML characters from text and attribute values", () =
   expect(xml).not.toContain("\u0007");
   expect(xml).not.toContain("\u001f");
   expect(xml).toContain("Bad\ttab\nlf\rcr");
+  expect(xml).toContain("<link>https://nzb.example.com/api?t=get&amp;guid=abc</link>");
   expect(xml).toContain('<enclosure url="https://nzb.example.com/api?t=get&amp;guid=abc"');
   expect(xml).toContain('type="application/x-nzb"');
   expect(xml).toContain('<newznab:attr name="prowlarrindexer" value="upstream"/>');

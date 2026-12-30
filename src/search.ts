@@ -229,7 +229,7 @@ export function normalizeUpstreamUrl(rawUrl: string): string {
 
 function sizesWithinOnePercent(a: number | undefined, b: number | undefined): boolean {
   if (a === undefined || b === undefined) {
-    return true;
+    return false;
   }
   const max = Math.max(a, b);
   if (max <= 0) {
@@ -315,7 +315,7 @@ function isDuplicatePair(a: DecoratedItem, b: DecoratedItem): boolean {
   return false;
 }
 
-function deduplicateDecorated(items: DecoratedItem[]): DecoratedItem[] {
+function deduplicateScope(items: DecoratedItem[]): DecoratedItem[] {
   if (items.length === 0) {
     return [];
   }
@@ -375,6 +375,32 @@ function deduplicateDecorated(items: DecoratedItem[]): DecoratedItem[] {
   return Array.from(componentWinners.values()).sort((a, b) => a.inputOrder - b.inputOrder);
 }
 
+function deduplicateDecorated(
+  items: DecoratedItem[],
+  dedupAcrossIndexers: boolean,
+): DecoratedItem[] {
+  if (items.length === 0) {
+    return [];
+  }
+  if (dedupAcrossIndexers) {
+    return deduplicateScope(items);
+  }
+  const byIndexer = new Map<string, DecoratedItem[]>();
+  for (const entry of items) {
+    const group = byIndexer.get(entry.item.sourceIndexerName);
+    if (group) {
+      group.push(entry);
+    } else {
+      byIndexer.set(entry.item.sourceIndexerName, [entry]);
+    }
+  }
+  const survivors: DecoratedItem[] = [];
+  for (const group of byIndexer.values()) {
+    survivors.push(...deduplicateScope(group));
+  }
+  return survivors.sort((a, b) => a.inputOrder - b.inputOrder);
+}
+
 function parsePubDateMs(value: string | undefined): number | undefined {
   if (value === undefined || value.trim().length === 0) {
     return undefined;
@@ -410,9 +436,18 @@ function compareDecoratedForOrder(a: DecoratedItem, b: DecoratedItem): number {
   return a.inputOrder - b.inputOrder;
 }
 
-export function deduplicateItems(items: MappedItem[]): MappedItem[] {
+export interface DeduplicateOptions {
+  dedupAcrossIndexers?: boolean;
+}
+
+export function deduplicateItems(
+  items: MappedItem[],
+  options: DeduplicateOptions = {},
+): MappedItem[] {
   const decorated = items.map((item, index) => decorate(item, index));
-  return deduplicateDecorated(decorated).map((entry) => entry.item);
+  return deduplicateDecorated(decorated, options.dedupAcrossIndexers ?? false).map(
+    (entry) => entry.item,
+  );
 }
 
 export function sortItems(items: MappedItem[]): MappedItem[] {
@@ -422,7 +457,8 @@ export function sortItems(items: MappedItem[]): MappedItem[] {
 
 function buildEnclosureUrl(publicOrigin: string, callerKey: string, token: string): string {
   const base = publicOrigin.replace(/\/+$/u, "");
-  return `${base}/api?t=get&guid=${encodeURIComponent(token)}&apikey=${encodeURIComponent(callerKey)}`;
+  const encodedToken = encodeURIComponent(token);
+  return `${base}/api?t=get&guid=${encodedToken}&id=${encodedToken}&apikey=${encodeURIComponent(callerKey)}`;
 }
 
 interface BodyReadResult {
@@ -737,7 +773,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
         }
       }
 
-      const deduplicated = deduplicateDecorated(merged);
+      const deduplicated = deduplicateDecorated(merged, config.aggregator.dedupAcrossIndexers);
       const ordered = [...deduplicated].sort(compareDecoratedForOrder);
       const total = ordered.length;
       const page = ordered.slice(pagination.offset, pagination.offset + pagination.limit);

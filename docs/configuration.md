@@ -51,13 +51,14 @@ The proxy should still preserve the `Host` header.
 
 ## `aggregator`
 
-| Field               | Type                                          | Default                          | Meaning                                                                                                                                                                                                                                                                 |
-| ------------------- | --------------------------------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `searchTimeoutMs`   | positive integer                              | `10000`                          | Default per-indexer search timeout in milliseconds. Stays armed until the upstream response body is fully read.                                                                                                                                                         |
-| `maxResults`        | positive integer                              | `1000`                           | Maximum merged result window. Client `limit` is clamped so `offset + limit <= maxResults`; upstream requests use `limit = min(offset + limit, maxResults)` (further capped by per-indexer `maxUpstreamLimit`) and `offset = 0`. Advertised as `limits max` in `t=caps`. |
-| `grabLinkTtlHours`  | positive number (fractions allowed)           | `24`                             | Lifetime of signed grab links in hours. Tokens are rejected at or after expiry.                                                                                                                                                                                         |
-| `upstreamUserAgent` | non-empty string                              | desktop Chrome User-Agent string | User-Agent sent to upstream indexers. The inbound client's User-Agent is never forwarded.                                                                                                                                                                               |
-| `proxyUrl`          | optional absolute `http`/`https` URL, or `""` | unset                            | Global HTTP(S) proxy for upstream search and grab requests. Empty/absent means direct. URL credentials are supported and never logged.                                                                                                                                  |
+| Field                 | Type                                          | Default                          | Meaning                                                                                                                                                                                                                                                                                                                                          |
+| --------------------- | --------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `searchTimeoutMs`     | positive integer                              | `10000`                          | Default per-indexer search timeout in milliseconds. Stays armed until the upstream response body is fully read.                                                                                                                                                                                                                                  |
+| `maxResults`          | positive integer                              | `1000`                           | Maximum merged result window. Client `limit` is clamped so `offset + limit <= maxResults`; upstream requests use `limit = min(offset + limit, maxResults)` (further capped by per-indexer `maxUpstreamLimit`) and `offset = 0`. Advertised as `limits max` in `t=caps`.                                                                          |
+| `grabLinkTtlHours`    | positive number (fractions allowed)           | `24`                             | Lifetime of signed grab links in hours. Tokens are rejected at or after expiry.                                                                                                                                                                                                                                                                  |
+| `upstreamUserAgent`   | non-empty string                              | desktop Chrome User-Agent string | User-Agent sent to upstream indexers. The inbound client's User-Agent is never forwarded.                                                                                                                                                                                                                                                        |
+| `proxyUrl`            | optional absolute `http`/`https` URL, or `""` | unset                            | Global HTTP(S) proxy for upstream search and grab requests. Empty/absent means direct. URL credentials are supported and never logged.                                                                                                                                                                                                           |
+| `dedupAcrossIndexers` | boolean                                       | `false`                          | Default `false` deduplicates only within each indexer and keeps one result per release per indexer (matching native AIOStreams indexers; AIOStreams dedups across addons itself). Set `true` to collapse identical releases across indexers, keeping the lowest-`priority` indexer's item. Missing sizes never count as a duplicate title match. |
 
 ### Proxy and User-Agent precedence
 
@@ -114,6 +115,9 @@ aggregator:
   upstreamUserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
   # Optional global proxy for all upstream searches and grabs.
   # proxyUrl: "http://proxyuser:proxypass@proxy.example.com:8080"
+  # Keep one result per indexer for the same release (default false);
+  # set true to collapse identical releases across indexers here.
+  # dedupAcrossIndexers: false
 
 logging:
   # debug | info | warn | error; overridden by LOG_LEVEL.
@@ -263,13 +267,17 @@ The process logs `startup failed` and exits with code 1 **before binding any por
 
 ### Deduplication rule
 
-After merging, items are grouped as duplicates when any of these hold:
+By default (`aggregator.dedupAcrossIndexers: false`) deduplication is limited to items from the **same indexer**, so the same release returned by two indexers stays two items — one stream per indexer, like native AIOStreams indexers. Set `aggregator.dedupAcrossIndexers: true` to also deduplicate across indexers.
 
-- **Title + size**: both items have the same non-empty normalized title (Unicode lowercase, runs of non-alphanumeric characters collapsed to a single space, trimmed) AND either both sizes are present and within ±1%, or at least one size is missing. Two items with the same title but materially different sizes (e.g. 1.0 GB vs 4.4 GB) are both kept.
+Within the deduplication scope (one indexer by default, all indexers when enabled), items are grouped as duplicates when any of these hold:
+
+- **Title + size**: both items have the same non-empty normalized title (Unicode lowercase, runs of non-alphanumeric characters collapsed to a single space, trimmed) AND **both** sizes are present and within ±1%. A missing size is never treated as a title duplicate; two items with the same title but materially different sizes (e.g. 1.0 GB vs 4.4 GB) are both kept.
 - **GUID**: upstream GUIDs match.
 - **URL**: normalized upstream URLs match (credentials, fragment, and `apikey` removed; query parameters sorted).
 
 For each duplicate group the survivor is chosen by lowest `priority`, then indexer `name`, then deterministic input order.
+
+Each result's `<link>` element equals its `<enclosure url>` (the signed aggregator grab URL). The grab URL carries the signed token in both `guid` and `id` query parameters so Newznab-aware clients such as AIOStreams derive a unique, stable NZB identity per item instead of collapsing all items under one URL hash.
 
 ### Ordering and pagination
 

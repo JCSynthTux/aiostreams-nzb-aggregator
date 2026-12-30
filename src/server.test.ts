@@ -148,6 +148,7 @@ function makeConfig(options: ConfigOptions = {}): RuntimeConfig {
       grabLinkTtlHours: 24,
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
+      dedupAcrossIndexers: false,
       ...options.aggregator,
     },
     indexers: options.indexers ?? [],

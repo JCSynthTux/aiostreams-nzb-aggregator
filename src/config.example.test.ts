@@ -34,6 +34,7 @@ test("config.example.yaml and secrets.example.yaml load through the config loade
   expect(config.aggregator.defaultCats).toBe(DEFAULT_CATS);
   // Example config includes a global proxy placeholder with credentials.
   expect(config.aggregator.proxyUrl).toBeUndefined();
+  expect(config.aggregator.dedupAcrossIndexers).toBe(false);
   expect(config.logLevel).toBe("info");
   expect(config.logTitles).toBe(false);
 

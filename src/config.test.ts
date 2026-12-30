@@ -106,6 +106,7 @@ test("defaults are applied when optional settings are omitted", () => {
   expect(config.aggregator.upstreamUserAgent).toMatch(/Mozilla\/5\.0/);
   expect(config.aggregator.proxyUrl).toBeUndefined();
   expect(config.aggregator.defaultCats).toBe(DEFAULT_CATS);
+  expect(config.aggregator.dedupAcrossIndexers).toBe(false);
   expect(config.auth.apiKeys).toEqual([CLIENT_KEY]);
   expect(config.grabSecret).toBe(GRAB_SECRET);
   expect(config.logLevel).toBe("info");
@@ -300,6 +301,34 @@ test("invalid logging.logTitles fails startup naming the field without secrets",
           [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
         );
         expect(error.message).toContain("logging.logTitles");
+      },
+    );
+  }
+});
+
+test("aggregator.dedupAcrossIndexers defaults to false and accepts boolean true", () => {
+  const defaultConfig = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  );
+  expect(defaultConfig.aggregator.dedupAcrossIndexers).toBe(false);
+
+  const enabledConfig = withFixture(
+    { config: baseConfig({ aggregator: { dedupAcrossIndexers: true } }), secrets: baseSecrets() },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(enabledConfig.aggregator.dedupAcrossIndexers).toBe(true);
+});
+
+test("invalid aggregator.dedupAcrossIndexers fails startup naming the field without secrets", () => {
+  for (const bad of ["yes", "false", 1, null]) {
+    withFixture(
+      { config: baseConfig({ aggregator: { dedupAcrossIndexers: bad } }), secrets: baseSecrets() },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("aggregator.dedupAcrossIndexers");
       },
     );
   }

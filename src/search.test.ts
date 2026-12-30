@@ -98,6 +98,7 @@ function makeConfig(
       grabLinkTtlHours: 24,
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
+      dedupAcrossIndexers: false,
       ...aggregatorOverrides,
     },
     indexers,
@@ -1460,6 +1461,7 @@ test("enclosure URLs target the aggregator with encoded caller key and signed to
     expect(url.searchParams.get("apikey")).toBe(callerKey);
     const token = url.searchParams.get("guid");
     expect(token).toBeTruthy();
+    expect(url.searchParams.get("id")).toBe(token);
     const [payloadPart] = String(token).split(".");
     const payload = JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8")) as Record<
       string,
@@ -1568,120 +1570,150 @@ function mappedItem(overrides: Partial<MappedItem> & { title: string }): MappedI
   };
 }
 
-test("deduplication normalizes titles, handles size tolerance, GUID/URL matches, and priority", () => {
-  const alpha = mappedItem({
+test("deduplication defaults to within-indexer and handles missing sizes, GUID/URL matches, and priority", () => {
+  const alphaRelease = mappedItem({
     title: "Movie.A.2024.1080p",
-    size: undefined,
-    sizeBytes: undefined,
+    size: "1000000000",
+    sizeBytes: 1000000000,
     sourceIndexerName: "alpha",
     indexerPriority: 10,
     upstreamGuid: "g-a",
     guid: "g-a",
     upstreamUrl: "https://alpha.example/nzb/a",
   });
-  const beta = mappedItem({
+  const betaRelease = mappedItem({
     title: "movie a 2024 1080p",
-    size: undefined,
-    sizeBytes: undefined,
+    size: "1005000000",
+    sizeBytes: 1005000000,
     sourceIndexerName: "beta",
     indexerPriority: 20,
     upstreamGuid: "g-b",
     guid: "g-b",
     upstreamUrl: "https://beta.example/nzb/b",
   });
-  const missingSize = deduplicateItems([beta, alpha]);
-  expect(missingSize).toHaveLength(1);
-  expect(missingSize[0].sourceIndexerName).toBe("alpha");
 
-  const sameTitleDifferentSizes = deduplicateItems([
-    mappedItem({
-      title: "Movie.2024.1080p",
-      size: "1073741824",
-      sizeBytes: 1073741824,
-      sourceIndexerName: "alpha",
-      upstreamGuid: "big-a",
-      guid: "big-a",
-      upstreamUrl: "https://alpha.example/nzb/big-a",
-    }),
-    mappedItem({
-      title: "Movie.2024.1080p",
-      size: "4400000000",
-      sizeBytes: 4400000000,
-      sourceIndexerName: "beta",
-      upstreamGuid: "big-b",
-      guid: "big-b",
-      upstreamUrl: "https://beta.example/nzb/big-b",
-    }),
-  ]);
-  expect(sameTitleDifferentSizes).toHaveLength(2);
+  // Default: same release from two indexers stays two items.
+  const defaultKept = deduplicateItems([alphaRelease, betaRelease]);
+  expect(defaultKept).toHaveLength(2);
+  expect(defaultKept.map((item) => item.sourceIndexerName).sort()).toEqual(["alpha", "beta"]);
 
-  const withinOnePercent = deduplicateItems([
-    mappedItem({
-      title: "Movie.2024.1080p",
-      size: "1005000000",
-      sizeBytes: 1005000000,
-      sourceIndexerName: "beta",
-      indexerPriority: 20,
-      upstreamGuid: "close-b",
-      guid: "close-b",
-      upstreamUrl: "https://beta.example/nzb/close-b",
-    }),
-    mappedItem({
-      title: "Movie.2024.1080p",
-      size: "1000000000",
-      sizeBytes: 1000000000,
-      sourceIndexerName: "alpha",
-      indexerPriority: 10,
-      upstreamGuid: "close-a",
-      guid: "close-a",
-      upstreamUrl: "https://alpha.example/nzb/close-a",
-    }),
-  ]);
-  expect(withinOnePercent).toHaveLength(1);
-  expect(withinOnePercent[0].sourceIndexerName).toBe("alpha");
+  // Default: same-indexer duplicates by title+size, GUID, or URL are removed.
+  const alphaSameTitle = mappedItem({
+    title: "movie a 2024 1080p",
+    size: "1005000000",
+    sizeBytes: 1005000000,
+    sourceIndexerName: "alpha",
+    indexerPriority: 10,
+    upstreamGuid: "g-a2",
+    guid: "g-a2",
+    upstreamUrl: "https://alpha.example/nzb/a2",
+  });
+  const alphaSameGuid = mappedItem({
+    title: "Different Title",
+    sourceIndexerName: "alpha",
+    indexerPriority: 10,
+    upstreamGuid: "g-a",
+    guid: "g-a",
+    upstreamUrl: "https://alpha.example/nzb/a3",
+  });
+  const alphaSameUrl = mappedItem({
+    title: "Other Title",
+    sourceIndexerName: "alpha",
+    indexerPriority: 10,
+    upstreamGuid: "g-a4",
+    guid: "g-a4",
+    upstreamUrl: "https://alpha.example/nzb/a",
+  });
+  expect(deduplicateItems([alphaRelease, alphaSameTitle])).toHaveLength(1);
+  expect(deduplicateItems([alphaRelease, alphaSameGuid])).toHaveLength(1);
+  expect(deduplicateItems([alphaRelease, alphaSameUrl])).toHaveLength(1);
 
-  const sameGuid = deduplicateItems([
-    mappedItem({
-      title: "Title One",
-      sourceIndexerName: "alpha",
-      indexerPriority: 10,
-      upstreamGuid: "shared-guid",
-      guid: "shared-guid",
-      upstreamUrl: "https://alpha.example/nzb/1",
-    }),
-    mappedItem({
-      title: "Totally Different",
-      sourceIndexerName: "beta",
-      indexerPriority: 20,
-      upstreamGuid: "shared-guid",
-      guid: "shared-guid",
-      upstreamUrl: "https://beta.example/nzb/2",
-    }),
-  ]);
-  expect(sameGuid).toHaveLength(1);
-  expect(sameGuid[0].sourceIndexerName).toBe("alpha");
+  // Default: cross-indexer GUID and URL matches are not merged.
+  const betaSameGuid = mappedItem({
+    title: "Unrelated",
+    sourceIndexerName: "beta",
+    upstreamGuid: "g-a",
+    guid: "g-a",
+    upstreamUrl: "https://beta.example/nzb/other",
+  });
+  const betaSameUrl = mappedItem({
+    title: "Unrelated 2",
+    sourceIndexerName: "beta",
+    indexerPriority: 20,
+    upstreamGuid: "g-b2",
+    guid: "g-b2",
+    upstreamUrl: "https://alpha.example/nzb/a",
+  });
+  expect(deduplicateItems([alphaRelease, betaSameGuid])).toHaveLength(2);
+  expect(deduplicateItems([alphaRelease, betaSameUrl])).toHaveLength(2);
 
-  const sameUrl = deduplicateItems([
-    mappedItem({
-      title: "URL One",
-      sourceIndexerName: "alpha",
-      indexerPriority: 10,
-      upstreamGuid: "u1",
-      guid: "u1",
-      upstreamUrl: "https://shared.example:443/nzb/1?b=2&a=1",
-    }),
-    mappedItem({
-      title: "URL Two",
-      sourceIndexerName: "beta",
-      indexerPriority: 20,
-      upstreamGuid: "u2",
-      guid: "u2",
-      upstreamUrl: "https://shared.example/nzb/1?a=1&b=2",
-    }),
-  ]);
-  expect(sameUrl).toHaveLength(1);
-  expect(sameUrl[0].sourceIndexerName).toBe("alpha");
+  // Enabled: cross-indexer same title + size within 1% merges to the priority winner.
+  const merged = deduplicateItems([betaRelease, alphaRelease], { dedupAcrossIndexers: true });
+  expect(merged).toHaveLength(1);
+  expect(merged[0].sourceIndexerName).toBe("alpha");
 
+  // Enabled: a missing size on either side is never a title duplicate.
+  const missingAlpha = mappedItem({
+    title: "Movie.A.2024.1080p",
+    size: undefined,
+    sizeBytes: undefined,
+    sourceIndexerName: "alpha",
+    indexerPriority: 10,
+    upstreamGuid: "missing-a",
+    guid: "missing-a",
+    upstreamUrl: "https://alpha.example/nzb/missing-a",
+  });
+  const missingBeta = mappedItem({
+    title: "movie a 2024 1080p",
+    size: undefined,
+    sizeBytes: undefined,
+    sourceIndexerName: "beta",
+    indexerPriority: 20,
+    upstreamGuid: "missing-b",
+    guid: "missing-b",
+    upstreamUrl: "https://beta.example/nzb/missing-b",
+  });
+  expect(deduplicateItems([missingAlpha, missingBeta], { dedupAcrossIndexers: true })).toHaveLength(
+    2,
+  );
+  expect(
+    deduplicateItems([missingAlpha, alphaRelease], { dedupAcrossIndexers: true }),
+  ).toHaveLength(2);
+  expect(deduplicateItems([alphaRelease, missingBeta], { dedupAcrossIndexers: true })).toHaveLength(
+    2,
+  );
+
+  // Enabled: materially different sizes are both kept.
+  const bigAlpha = mappedItem({
+    title: "Movie.2024.1080p",
+    size: "1073741824",
+    sizeBytes: 1073741824,
+    sourceIndexerName: "alpha",
+    upstreamGuid: "big-a",
+    guid: "big-a",
+    upstreamUrl: "https://alpha.example/nzb/big-a",
+  });
+  const bigBeta = mappedItem({
+    title: "Movie.2024.1080p",
+    size: "4400000000",
+    sizeBytes: 4400000000,
+    sourceIndexerName: "beta",
+    indexerPriority: 20,
+    upstreamGuid: "big-b",
+    guid: "big-b",
+    upstreamUrl: "https://beta.example/nzb/big-b",
+  });
+  expect(deduplicateItems([bigAlpha, bigBeta], { dedupAcrossIndexers: true })).toHaveLength(2);
+
+  // Enabled: cross-indexer GUID and URL matches still merge.
+  expect(
+    deduplicateItems([alphaRelease, betaSameGuid], { dedupAcrossIndexers: true }),
+  ).toHaveLength(1);
+  expect(deduplicateItems([alphaRelease, betaSameUrl], { dedupAcrossIndexers: true })).toHaveLength(
+    1,
+  );
+
+  // Empty normalized titles are never a title match.
   const emptyTitles = deduplicateItems([
     mappedItem({
       title: "!!!",
@@ -1692,7 +1724,7 @@ test("deduplication normalizes titles, handles size tolerance, GUID/URL matches,
     }),
     mappedItem({
       title: "---",
-      sourceIndexerName: "beta",
+      sourceIndexerName: "alpha",
       upstreamGuid: "empty-2",
       guid: "empty-2",
       upstreamUrl: "https://alpha.example/nzb/e2",
@@ -1701,21 +1733,22 @@ test("deduplication normalizes titles, handles size tolerance, GUID/URL matches,
   expect(emptyTitles).toHaveLength(2);
 });
 
-test("end-to-end dedup keeps higher-priority indexer and keeps different sizes", async () => {
+test("end-to-end dedup keeps one item per indexer by default and merges across indexers when enabled", async () => {
   const alpha = startServer((req) => {
     const origin = new URL(req.url).origin;
     return new Response(
       rssFeed(
         [
           {
-            title: "Movie.A.2024.1080p",
+            title: "Shared.Movie.2024",
             guid: "alpha-g1",
+            size: "1000000000",
             enclosureUrl: `${origin}/nzb/a1`,
           },
           {
-            title: "Sized Movie",
+            title: "Alpha.Only",
             guid: "alpha-g2",
-            size: "1073741824",
+            size: "100",
             enclosureUrl: `${origin}/nzb/a2`,
           },
         ],
@@ -1729,14 +1762,15 @@ test("end-to-end dedup keeps higher-priority indexer and keeps different sizes",
       rssFeed(
         [
           {
-            title: "movie a 2024 1080p",
+            title: "shared movie 2024",
             guid: "beta-g1",
+            size: "1005000000",
             enclosureUrl: `${origin}/nzb/b1`,
           },
           {
-            title: "Sized Movie",
+            title: "Beta.Only",
             guid: "beta-g2",
-            size: "4400000000",
+            size: "100",
             enclosureUrl: `${origin}/nzb/b2`,
           },
         ],
@@ -1745,30 +1779,35 @@ test("end-to-end dedup keeps higher-priority indexer and keeps different sizes",
     );
   });
   try {
-    const indexers = [
-      makeIndexer(beta.origin, { name: "beta", priority: 20 }),
-      makeIndexer(alpha.origin, { name: "alpha", priority: 10 }),
-    ];
-    const harness = createHarness(makeConfig(indexers));
-    const result = await harness.service.search(
+    const alphaIndexer = makeIndexer(alpha.origin, { name: "alpha", priority: 10 });
+    const betaIndexer = makeIndexer(beta.origin, { name: "beta", priority: 20 });
+
+    const defaultHarness = createHarness(makeConfig([alphaIndexer, betaIndexer]));
+    const defaultResult = await defaultHarness.service.search(
       {},
-      {
-        publicOrigin: "https://nzb.example.com",
-        callerKey: CLIENT_KEY,
-      },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
     );
-    expect(result.items).toHaveLength(3);
-    const normalized = result.items.find(
-      (item) => item.sourceIndexerName === "alpha" && item.title === "Movie.A.2024.1080p",
+    expect(defaultResult.total).toBe(4);
+    const sharedDefault = defaultResult.items.filter(
+      (item) => normalizeTitle(item.title) === "shared movie 2024",
     );
-    expect(normalized).toBeDefined();
-    expect(
-      result.items.some(
-        (item) => item.sourceIndexerName === "beta" && item.title === "movie a 2024 1080p",
-      ),
-    ).toBe(false);
-    const sized = result.items.filter((item) => item.title === "Sized Movie");
-    expect(sized).toHaveLength(2);
+    expect(sharedDefault.map((item) => item.sourceIndexerName).sort()).toEqual(["alpha", "beta"]);
+
+    const mergedHarness = createHarness(
+      makeConfig([alphaIndexer, betaIndexer], { dedupAcrossIndexers: true }),
+    );
+    const mergedResult = await mergedHarness.service.search(
+      {},
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    expect(mergedResult.total).toBe(3);
+    const sharedMerged = mergedResult.items.filter(
+      (item) => normalizeTitle(item.title) === "shared movie 2024",
+    );
+    expect(sharedMerged).toHaveLength(1);
+    expect(sharedMerged[0].sourceIndexerName).toBe("alpha");
+    expect(mergedResult.items.some((item) => item.title === "Alpha.Only")).toBe(true);
+    expect(mergedResult.items.some((item) => item.title === "Beta.Only")).toBe(true);
   } finally {
     alpha.server.stop(true);
     beta.server.stop(true);
@@ -1921,7 +1960,7 @@ test("merged pagination slices sorted deduplicated results and reports total and
       makeIndexer(alpha.origin, { name: "alpha", priority: 10 }),
       makeIndexer(beta.origin, { name: "beta", priority: 20 }),
     ];
-    const harness = createHarness(makeConfig(indexers));
+    const harness = createHarness(makeConfig(indexers, { dedupAcrossIndexers: true }));
     const result = await harness.service.search(
       { offset: "1", limit: "2" },
       {

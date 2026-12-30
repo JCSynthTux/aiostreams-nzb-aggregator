@@ -63,6 +63,7 @@ function makeConfig(
       grabLinkTtlHours: 24,
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: "2000,5000",
+      dedupAcrossIndexers: false,
     },
     indexers: [indexer],
     auth: { apiKeys: [CLIENT_KEY] },

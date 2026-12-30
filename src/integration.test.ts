@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,7 +114,9 @@ interface Harness {
   cleanup(): Promise<void>;
 }
 
-function createHarness(options: { logLevel?: LogLevel; logTitles?: boolean } = {}): Harness {
+function createHarness(
+  options: { logLevel?: LogLevel; logTitles?: boolean; dedupAcrossIndexers?: boolean } = {},
+): Harness {
   const alpha = startFakeUpstream();
   const beta = startFakeUpstream();
   const alphaIndexer: ResolvedIndexer = {
@@ -154,6 +157,7 @@ function createHarness(options: { logLevel?: LogLevel; logTitles?: boolean } = {
       grabLinkTtlHours: 24,
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
+      dedupAcrossIndexers: options.dedupAcrossIndexers ?? false,
     },
     indexers: [alphaIndexer, betaIndexer],
     auth: { apiKeys: [CLIENT_KEY] },
@@ -414,25 +418,35 @@ test("parallel fan-out hits both indexers concurrently, dedups, orders, and emit
 
     const body = await response.text();
     const parsed = parseRss(body);
-    expect(parsed.items).toHaveLength(3);
+    expect(parsed.items).toHaveLength(4);
     expect(parsed.items.map((item) => item.title)).toEqual([
       "Beta.Newest",
       "Shared.Release.2024",
+      "Shared Release 2024",
       "Alpha.Older",
     ]);
     expect(parsed.response["@_offset"]).toBe("0");
-    expect(parsed.response["@_total"]).toBe("3");
+    expect(parsed.response["@_total"]).toBe("4");
 
     const shared = parsed.items[1];
+    expect(shared.title).toBe("Shared.Release.2024");
     expect(nodeText(shared.guid)).toBe("shared-guid");
     const sharedAttrs = itemAttrs(shared);
     expect(sharedAttrs).toContainEqual({ name: "sourceIndexerName", value: "alpha" });
     expect(sharedAttrs).toContainEqual({ name: "prowlarrindexer", value: "upstream-name" });
+    const betaShared = parsed.items[2];
+    expect(itemAttrs(betaShared)).toContainEqual({
+      name: "sourceIndexerName",
+      value: "beta",
+    });
 
     const expectedEncodedKey = encodeURIComponent(CLIENT_KEY);
+    const enclosureUrls = new Set<string>();
     for (const item of parsed.items) {
       const enclosure = enclosureOf(item);
       const enclosureUrl = String(enclosure["@_url"] ?? "");
+      expect(item.link).toBe(enclosureUrl);
+      enclosureUrls.add(enclosureUrl);
       expect(enclosureUrl.startsWith("https://agg.example.com/api?t=get&guid=")).toBe(true);
       expect(enclosureUrl).toContain(`apikey=${expectedEncodedKey}`);
       expect(String(enclosure["@_type"] ?? "").toLowerCase()).toContain("nzb");
@@ -440,7 +454,10 @@ test("parallel fan-out hits both indexers concurrently, dedups, orders, and emit
       expect(enclosureUrl).not.toContain(BETA_KEY);
       expect(enclosureUrl).not.toContain(harness.alpha.origin);
       expect(enclosureUrl).not.toContain(harness.beta.origin);
+      const parsedEnclosure = new URL(enclosureUrl);
+      expect(parsedEnclosure.searchParams.get("id")).toBe(parsedEnclosure.searchParams.get("guid"));
     }
+    expect(enclosureUrls.size).toBe(parsed.items.length);
 
     const sharedEnclosure = new URL(String(enclosureOf(shared)["@_url"]));
     expect(sharedEnclosure.searchParams.get("apikey")).toBe(CLIENT_KEY);
@@ -452,6 +469,82 @@ test("parallel fan-out hits both indexers concurrently, dedups, orders, and emit
     expect(payloadUrl.searchParams.has("apikey")).toBe(false);
     expect(String(payload.url)).not.toContain(ALPHA_KEY);
     expect(payloadUrl.pathname).toBe("/nzb/shared");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("same release from two indexers yields distinct links, enclosures, and AIOStreams NZB identities", async () => {
+  const harness = createHarness();
+  try {
+    const makeHandler =
+      (origin: string): UpstreamHandler =>
+      (_request, url) => {
+        if (url.pathname !== "/api") {
+          return new Response("not found", { status: 404 });
+        }
+        return new Response(
+          rssFeed(
+            [
+              {
+                title: "Same.Release.2024.1080p",
+                guid: `same-guid-${origin}`,
+                pubDate: "Mon, 01 Jan 2024 12:00:00 GMT",
+                size: "1073741824",
+                enclosureUrl: `${origin}/nzb/same?apikey=upstream`,
+                enclosureLength: "1073741824",
+              },
+            ],
+            origin,
+          ),
+          { status: 200, headers: { "Content-Type": "application/xml" } },
+        );
+      };
+    harness.alpha.setHandler(makeHandler(harness.alpha.origin));
+    harness.beta.setHandler(makeHandler(harness.beta.origin));
+
+    const response = await harness.app.request(searchPath({ t: "search", q: "same" }));
+    expect(response.status).toBe(200);
+    const parsed = parseRss(await response.text());
+    expect(parsed.items).toHaveLength(2);
+
+    const links = parsed.items.map((item) => String(item.link ?? ""));
+    const enclosures = parsed.items.map((item) => String(enclosureOf(item)["@_url"] ?? ""));
+    expect(links).toEqual(enclosures);
+    expect(new Set(links).size).toBe(2);
+    expect(new Set(enclosures).size).toBe(2);
+
+    // Mirror AIOStreams' canonicalNzbHash/hashNzbUrl (debrid/utils.ts):
+    // a newznab /api?t=get|g&id=... URL keeps only t and id; otherwise the
+    // query is stripped entirely, making every such URL hash identically.
+    const aioStreamsNzbHash = (nzbUrl: string): string => {
+      const url = new URL(nzbUrl);
+      const pathName = url.pathname.replace(/\/$/, "");
+      if (pathName.endsWith("/api")) {
+        const params = url.searchParams;
+        if (["get", "g"].includes(params.get("t") ?? "") && params.get("id")) {
+          for (const key of Array.from(params.keys())) {
+            if (key !== "t" && key !== "id") {
+              params.delete(key);
+            }
+          }
+          return createHash("md5").update(url.toString()).digest("hex");
+        }
+      }
+      return createHash("md5").update(nzbUrl.split("?")[0].split("#")[0]).digest("hex");
+    };
+    const nzbHashes = enclosures.map(aioStreamsNzbHash);
+    expect(new Set(nzbHashes).size).toBe(parsed.items.length);
+    // AIOStreams' usenet dedup identity key is `infoHash:${stream.nzbUrl}`
+    // (deduplicator.ts), where nzbUrl is the per-item enclosure URL.
+    const dedupKeys = enclosures.map((url) => `infoHash:${url}`);
+    expect(new Set(dedupKeys).size).toBe(parsed.items.length);
+    expect(new Set(dedupKeys).size).toBe(2);
+    for (const enclosureUrl of enclosures) {
+      const url = new URL(enclosureUrl);
+      expect(url.searchParams.get("id")).toBe(url.searchParams.get("guid"));
+      expect(url.searchParams.get("apikey")).toBe(CLIENT_KEY);
+    }
   } finally {
     await harness.cleanup();
   }
@@ -485,7 +578,7 @@ test("client search type t is forwarded to each upstream for movie, tvsearch, an
       const response = await harness.app.request(searchPath({ t, q: "query" }));
       expect(response.status).toBe(200);
       const parsed = parseRss(await response.text());
-      expect(parsed.items).toHaveLength(1);
+      expect(parsed.items).toHaveLength(2);
       const alphaUrl = harness.alpha.requests[harness.alpha.requests.length - 1].url;
       const betaUrl = harness.beta.requests[harness.beta.requests.length - 1].url;
       expect(alphaUrl.searchParams.get("t")).toBe(t);
@@ -535,8 +628,13 @@ test("production failure fixture: upstream without t returns Newznab error 200, 
     );
     expect(response.status).toBe(200);
     const parsed = parseRss(await response.text());
-    expect(parsed.items).toHaveLength(1);
-    expect(parsed.items[0].title).toBe("Production.Item");
+    expect(parsed.items).toHaveLength(2);
+    expect(parsed.items.every((item) => item.title === "Production.Item")).toBe(true);
+    expect(
+      parsed.items
+        .map((item) => itemAttrs(item))
+        .map((attrs) => attrs.find((a) => a.name === "sourceIndexerName")?.value),
+    ).toEqual(["alpha", "beta"]);
     for (const upstream of [harness.alpha, harness.beta]) {
       expect(upstream.requests).toHaveLength(1);
       expect(upstream.requests[0].url.searchParams.get("t")).toBe("tvsearch");
@@ -1044,8 +1142,12 @@ test("AIOStreams-shape smoke: parsed caps, tvsearch with apikey last, nzb enclos
     const enclosure = enclosureOf(item);
     expect(String(enclosure["@_type"] ?? "").toLowerCase()).toContain("nzb");
     const enclosureUrl = String(enclosure["@_url"] ?? "");
+    expect(item.link).toBe(enclosureUrl);
     expect(enclosureUrl.startsWith("https://agg.example.com/api?t=get&guid=")).toBe(true);
     expect(enclosureUrl).toContain(`apikey=${encodeURIComponent(CLIENT_KEY)}`);
+    expect(new URL(enclosureUrl).searchParams.get("id")).toBe(
+      new URL(enclosureUrl).searchParams.get("guid"),
+    );
 
     const grab = await harness.app.fetch(new Request(enclosureUrl));
     expect(grab.status).toBe(200);

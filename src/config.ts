@@ -56,6 +56,7 @@ export interface RuntimeConfig {
     upstreamUserAgent: string;
     proxyUrl?: string;
     defaultCats: string;
+    dedupAcrossIndexers: boolean;
   };
   indexers: ResolvedIndexer[];
   auth: {
@@ -223,6 +224,7 @@ const AggregatorSchema = z.object({
   grabLinkTtlHours: z.number().positive().default(24),
   upstreamUserAgent: nonBlankString.default(DEFAULT_UPSTREAM_USER_AGENT),
   proxyUrl: proxyUrlSchema.optional(),
+  dedupAcrossIndexers: z.boolean({ error: "must be a boolean" }).default(false),
 });
 
 const LoggingSchema = z.object({
@@ -463,6 +465,7 @@ export function loadRuntimeConfig(
         ? { proxyUrl: config.aggregator.proxyUrl }
         : {}),
       defaultCats: DEFAULT_CATS,
+      dedupAcrossIndexers: config.aggregator.dedupAcrossIndexers,
     },
     indexers,
     auth: {

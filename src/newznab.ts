@@ -235,6 +235,7 @@ export function rssXml(options: RssXmlOptions): string {
   for (const item of options.items) {
     lines.push("    <item>");
     lines.push(`      <title>${xmlEscape(item.title)}</title>`);
+    lines.push(`      <link>${xmlEscape(item.enclosureUrl)}</link>`);
     const permaLink = isAbsoluteHttpUrl(item.guid);
     lines.push(
       `      <guid isPermaLink="${permaLink ? "true" : "false"}">${xmlEscape(item.guid)}</guid>`,
