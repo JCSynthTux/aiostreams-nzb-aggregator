@@ -2,9 +2,9 @@ import type { Authenticator } from "./auth";
 import { createAuthenticator, invalidCredentialsXml } from "./auth";
 import type { RuntimeConfig } from "./config";
 import { validateHost } from "./config";
-import { createGrabService, type GrabService } from "./grab";
-import type { Logger } from "./logger";
-import { logRequest } from "./logger";
+import { createGrabService, type GrabService, GrabTokenError } from "./grab";
+import type { Logger, RequestLogContext } from "./logger";
+import { hashSearchTitle, logRequest } from "./logger";
 import {
   type AggregatorMetrics,
   createAggregatorMetrics,
@@ -14,6 +14,7 @@ import {
 import { capsXml, errorXml, rssXml } from "./newznab";
 import {
   createSearchService,
+  type IndexerOutcome,
   SearchParamError,
   type SearchParams,
   type SearchService,
@@ -120,6 +121,51 @@ function normalizeBaseUrl(value: string): string {
   return value.replace(/\/+$/u, "");
 }
 
+const SEARCH_IDENTITY_PARAMS = [
+  "tvdbid",
+  "imdbid",
+  "tmdbid",
+  "season",
+  "ep",
+  "year",
+  "cat",
+] as const;
+
+/**
+ * Copy search identity parameters from the query into the request log context.
+ * Free-text titles are hashed (`qHash`) unless `logging.logTitles` is enabled;
+ * `apikey`, `guid`, and all other parameters are never copied.
+ */
+function populateSearchLogContext(url: URL, context: RequestLogContext, logTitles: boolean): void {
+  for (const key of SEARCH_IDENTITY_PARAMS) {
+    const value = url.searchParams.get(key);
+    if (value !== null) {
+      context[key] = value;
+    }
+  }
+  const q = url.searchParams.get("q");
+  if (q !== null) {
+    context.qHash = hashSearchTitle(q);
+    if (logTitles) {
+      context.q = q;
+    }
+  }
+}
+
+function summarizeOutcomes(outcomes: IndexerOutcome[]): NonNullable<RequestLogContext["indexers"]> {
+  const summary: NonNullable<RequestLogContext["indexers"]> = {};
+  for (const outcome of outcomes) {
+    summary[outcome.indexer] =
+      outcome.status === "success"
+        ? { status: "success", items: outcome.items }
+        : {
+            status: "error",
+            ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
+          };
+  }
+  return summary;
+}
+
 function extractSearchParams(url: URL): SearchParams {
   const params: SearchParams = {};
   for (const key of [
@@ -180,7 +226,11 @@ export function createApp(deps: AppDeps): App {
     return `${protocol}//${host}`;
   };
 
-  const handleApi = async (request: Request, url: URL): Promise<Response> => {
+  const handleApi = async (
+    request: Request,
+    url: URL,
+    logContext: RequestLogContext,
+  ): Promise<Response> => {
     if (!authenticator.authenticate(request)) {
       return xmlResponse(401, invalidCredentialsXml());
     }
@@ -203,6 +253,7 @@ export function createApp(deps: AppDeps): App {
     }
 
     if (t === "movie" || t === "tvsearch" || t === "search") {
+      populateSearchLogContext(url, logContext, config.logTitles);
       const callerKey = authenticator.extractKey(request) ?? "";
       try {
         const result = await search.search(extractSearchParams(url), {
@@ -210,6 +261,9 @@ export function createApp(deps: AppDeps): App {
           callerKey,
           signal: request.signal,
         });
+        logContext.items = result.items.length;
+        logContext.total = result.total;
+        logContext.indexers = summarizeOutcomes(result.outcomes);
         const body = rssXml({
           title: config.server.name,
           link: publicOrigin,
@@ -231,6 +285,12 @@ export function createApp(deps: AppDeps): App {
 
     if (t === "get") {
       const guid = url.searchParams.get("guid");
+      if (guid !== null && guid.length > 0) {
+        const verified = grab.verifyToken(guid);
+        if (!(verified instanceof GrabTokenError)) {
+          logContext.indexer = verified.indexer.name;
+        }
+      }
       try {
         const result = await grab.handleGrab(guid, { signal: request.signal });
         if (!result.ok) {
@@ -254,7 +314,11 @@ export function createApp(deps: AppDeps): App {
     return xmlResponse(400, errorXml(200, "Unsupported function"));
   };
 
-  const routeRequest = async (request: Request, url: URL): Promise<Response> => {
+  const routeRequest = async (
+    request: Request,
+    url: URL,
+    logContext: RequestLogContext,
+  ): Promise<Response> => {
     switch (url.pathname) {
       case "/healthz":
         return textResponse(200, "ok\n");
@@ -266,7 +330,7 @@ export function createApp(deps: AppDeps): App {
           headers: { "Content-Type": PROMETHEUS_CONTENT_TYPE },
         });
       case "/api":
-        return handleApi(request, url);
+        return handleApi(request, url, logContext);
       default:
         return textResponse(404, "Not Found\n");
     }
@@ -346,6 +410,7 @@ export function createApp(deps: AppDeps): App {
     }
     const pathWithQuery = `${url.pathname}${url.search}`;
     const logLevel = HEALTH_DEBUG_PATHS.has(url.pathname) ? "debug" : "info";
+    const logContext: RequestLogContext = {};
 
     let response: Response;
     try {
@@ -362,7 +427,7 @@ export function createApp(deps: AppDeps): App {
       } else {
         const release = acquireInFlight();
         try {
-          response = await routeRequest(request, url);
+          response = await routeRequest(request, url, logContext);
         } catch (error) {
           release();
           throw error;
@@ -386,6 +451,7 @@ export function createApp(deps: AppDeps): App {
       status: response.status,
       durationMs: Math.max(0, nowMs() - startedAt),
       level: logLevel,
+      context: logContext,
     });
     return response;
   };

@@ -49,7 +49,7 @@ Logs are one JSON object per line on stdout. Every line has `ts` (ISO-8601 UTC),
 
 ### Request log lines
 
-Every HTTP request emits one `msg: "request"` line:
+Every HTTP request emits one `msg: "request"` line. Core fields (`method`, `path`, `status`, `duration_ms`) are unchanged; `/api` requests add search identity and outcome fields when applicable:
 
 ```json
 {
@@ -57,14 +57,44 @@ Every HTTP request emits one `msg: "request"` line:
   "level": "info",
   "msg": "request",
   "method": "GET",
-  "path": "/api?t=movie&limit=100&offset=0",
+  "path": "/api?t=tvsearch&limit=100&offset=0",
   "status": 200,
-  "duration_ms": 412
+  "duration_ms": 412,
+  "tvdbid": "75299",
+  "season": "2",
+  "ep": "9",
+  "qHash": "5451e7723393",
+  "items": 40,
+  "total": 87,
+  "indexers": {
+    "althub": { "status": "success", "items": 40 },
+    "miatrix": { "status": "success", "items": 47 },
+    "ninjacentral": { "status": "error", "reason": "timeout" }
+  }
 }
 ```
 
-- **Path redaction allow-list**: only `t`, `limit`, and `offset` query parameters are kept. Every other parameter — including `apikey`, `guid`, `q`, `cat`, `imdbid` — is dropped entirely. Headers (including `X-Api-Key`) are never logged.
-- Request log level: `/api` requests log at `info`; `/healthz`, `/readyz`, and `/metrics` requests log at `debug` (so `info` logs stay quiet with health probes and scrapes).
+- **Path redaction allow-list**: `path` keeps only `t`, `limit`, and `offset` query parameters. Every other parameter — including `apikey`, `guid`, `q`, `cat`, `imdbid` — is dropped from `path`. Headers (including `X-Api-Key`), upstream keys, and URLs with query strings are never logged.
+- **Search identity fields** (search requests `t=movie|tvsearch|search`):
+  - `tvdbid`, `imdbid`, `tmdbid`, `season`, `ep`, `year`, `cat` — copied verbatim from the query when present (ids and codes are not secrets).
+  - `qHash` — always logged when `q` is present: first 12 lowercase hex characters of SHA-256 of the exact URL-decoded `q` value (case and spacing preserved).
+  - `q` — raw URL-decoded title, logged **only** when `logging.logTitles: true` (default `false`).
+  - `items` — number of items returned in the RSS response; `total` — merged total in `<newznab:response total>`.
+  - `indexers` — compact per-indexer outcome map for enabled indexers that were queried: `{ status: "success", items: N }` on success, or `{ status: "error", reason }` where `reason` is `timeout`, `network`, `http_status`, or `invalid_response`.
+- **Grab requests** (`t=get`): `indexer` is the resolved indexer name from the signed token. Streamed `bytes` is not logged: the request line is emitted when the response starts, before the NZB body is streamed to the client, so measuring it would require delaying the log line until the body completes.
+- **Caps requests** (`t=caps`): no extra search fields.
+- **Request log level**: `/api` requests log at `info`; `/healthz`, `/readyz`, and `/metrics` requests log at `debug` (so `info` logs stay quiet with health probes and scrapes).
+
+#### Correlating a known title without logging titles
+
+With the default `logging.logTitles: false`, compute the expected `qHash` from the exact title value the client sends (URL-decoded, case and spacing preserved):
+
+```bash
+echo -n "The Sopranos" | sha256sum | cut -c1-12
+# 5451e7723393
+```
+
+`printf '%s' "The Sopranos" | sha256sum | cut -c1-12` is equivalent. Set `logging.logTitles: true` only if logs are appropriately protected; then the raw `q` field appears alongside `qHash`.
 
 ### Lifecycle and error lines
 

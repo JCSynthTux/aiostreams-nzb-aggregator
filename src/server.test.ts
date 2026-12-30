@@ -126,6 +126,7 @@ interface ConfigOptions {
   apiKeys?: string[];
   name?: string;
   aggregator?: Partial<RuntimeConfig["aggregator"]>;
+  logTitles?: boolean;
 }
 
 function makeConfig(options: ConfigOptions = {}): RuntimeConfig {
@@ -153,6 +154,7 @@ function makeConfig(options: ConfigOptions = {}): RuntimeConfig {
     auth: { apiKeys: options.apiKeys ?? [CLIENT_KEY] },
     grabSecret: GRAB_SECRET,
     logLevel: "info",
+    logTitles: options.logTitles ?? false,
   };
 }
 
@@ -793,6 +795,7 @@ test("request logging includes required JSON fields, redacts paths/headers/secre
     expect(logs).not.toContain(UPSTREAM_KEY);
     expect(logs).not.toContain("secret-token");
     expect(logs).not.toContain("secret-value");
+    expect(logs).not.toContain("matrix");
     expect(logs.toLowerCase()).not.toContain("x-api-key");
 
     const lines = parseJsonLines(logs);
@@ -816,6 +819,23 @@ test("request logging includes required JSON fields, redacts paths/headers/secre
     expect(capsLog?.level).toBe("info");
     expect(typeof capsLog?.duration_ms).toBe("number");
     expect(Number(capsLog?.duration_ms)).toBeGreaterThanOrEqual(0);
+    for (const field of [
+      "tvdbid",
+      "imdbid",
+      "tmdbid",
+      "season",
+      "ep",
+      "year",
+      "cat",
+      "qHash",
+      "q",
+      "items",
+      "total",
+      "indexer",
+      "indexers",
+    ]) {
+      expect(capsLog).not.toHaveProperty(field);
+    }
 
     const searchLog = requestLines.find((line) => String(line.path).includes("limit=25"));
     expect(searchLog).toBeDefined();
@@ -826,6 +846,13 @@ test("request logging includes required JSON fields, redacts paths/headers/secre
     expect(searchPath).not.toContain("guid");
     expect(searchPath).not.toContain("q=");
     expect(searchPath).not.toContain("custom");
+    expect(searchLog?.qHash).toBe("6e00cd562cc2");
+    expect(searchLog).not.toHaveProperty("q");
+    expect(searchLog?.items).toBe(0);
+    expect(searchLog?.total).toBe(0);
+    expect(searchLog?.indexers).toEqual({
+      alpha: { status: "error", reason: "http_status" },
+    });
 
     const failureLog = lines.find(
       (line) => line.indexer === "alpha" && line.reason === "http_status",
@@ -879,6 +906,133 @@ test("request logging includes required JSON fields, redacts paths/headers/secre
     expect(warnLines[0].level).toBe("warn");
   } finally {
     await upstream.stop();
+  }
+});
+
+test("request logs include search identity, title hash, counts, and per-indexer outcomes; raw titles only with logTitles", async () => {
+  const alpha = startFakeUpstream((_request, url) => {
+    if (url.pathname === "/api") {
+      return new Response(
+        rssFeed(
+          [
+            {
+              title: "The.Sopranos.S02E09.1080p",
+              guid: "sop-1",
+              size: "500",
+              enclosureUrl: `${alpha.origin}/nzb/sop-1`,
+            },
+            {
+              title: "The.Sopranos.S02E09.720p",
+              guid: "sop-2",
+              size: "300",
+              enclosureUrl: `${alpha.origin}/nzb/sop-2`,
+            },
+          ],
+          alpha.origin,
+        ),
+        { status: 200, headers: { "Content-Type": "application/xml" } },
+      );
+    }
+    return new Response("nzb-content", {
+      status: 200,
+      headers: { "Content-Type": "application/x-nzb" },
+    });
+  });
+  const beta = startFakeUpstream(() => new Response("upstream down", { status: 503 }));
+  const gamma = startFakeUpstream(async () => {
+    await sleep(150);
+    return new Response("too late", { status: 200 });
+  });
+  try {
+    const config = makeConfig({
+      indexers: [
+        makeIndexer(alpha.origin, { name: "alpha" }),
+        makeIndexer(beta.origin, { name: "beta" }),
+        makeIndexer(gamma.origin, { name: "gamma", timeoutMs: 20 }),
+      ],
+    });
+    const harness = createHarness(config, { level: "info" });
+    const response = await harness.app.request(
+      `/api?t=tvsearch&tvdbid=75299&imdbid=tt0141842&tmdbid=1398&season=2&ep=9&year=1999&cat=5000&q=The%20Sopranos&limit=100&offset=0&apikey=${CLIENT_KEY}`,
+    );
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+    expect(xml).toContain("The.Sopranos.S02E09.1080p");
+
+    const logs = harness.logs();
+    expect(logs).not.toContain("Sopranos");
+    expect(logs).not.toContain("The%20Sopranos");
+    expect(logs).not.toContain(CLIENT_KEY);
+    expect(logs).not.toContain(UPSTREAM_KEY);
+
+    const searchLog = parseJsonLines(logs).find(
+      (line) =>
+        line.msg === "request" && typeof line.path === "string" && line.path.includes("t=tvsearch"),
+    );
+    expect(searchLog).toBeDefined();
+    expect(searchLog).toMatchObject({
+      method: "GET",
+      status: 200,
+      path: "/api?t=tvsearch&limit=100&offset=0",
+      tvdbid: "75299",
+      imdbid: "tt0141842",
+      tmdbid: "1398",
+      season: "2",
+      ep: "9",
+      year: "1999",
+      cat: "5000",
+      qHash: "5451e7723393",
+      items: 2,
+      total: 2,
+      indexers: {
+        alpha: { status: "success", items: 2 },
+        beta: { status: "error", reason: "http_status" },
+        gamma: { status: "error", reason: "timeout" },
+      },
+    });
+    expect(searchLog).not.toHaveProperty("q");
+    expect(searchLog).not.toHaveProperty("guid");
+    expect(logs).not.toContain("guid=");
+
+    const rawHarness = createHarness(
+      makeConfig({ indexers: [makeIndexer(alpha.origin, { name: "alpha" })], logTitles: true }),
+      { level: "info" },
+    );
+    const rawResponse = await rawHarness.app.request(
+      `/api?t=search&q=The%20Sopranos&apikey=${CLIENT_KEY}`,
+    );
+    expect(rawResponse.status).toBe(200);
+    await rawResponse.text();
+    const rawLogs = rawHarness.logs();
+    expect(rawLogs).toContain("The Sopranos");
+    const rawRequestLog = parseJsonLines(rawLogs).find(
+      (line) => line.msg === "request" && line.status === 200,
+    );
+    expect(rawRequestLog).toBeDefined();
+    expect(rawRequestLog?.q).toBe("The Sopranos");
+    expect(rawRequestLog?.qHash).toBe("5451e7723393");
+
+    const enclosure = extractEnclosureUrl(xml);
+    const enclosureUrl = new URL(enclosure);
+    const grabResponse = await harness.app.request(
+      `${enclosureUrl.pathname}${enclosureUrl.search}`,
+    );
+    expect(grabResponse.status).toBe(200);
+    expect(await grabResponse.text()).toBe("nzb-content");
+    const grabLogs = harness.logs();
+    const grabLog = parseJsonLines(grabLogs).find(
+      (line) => line.msg === "request" && String(line.path).includes("t=get"),
+    );
+    expect(grabLog).toBeDefined();
+    expect(grabLog?.indexer).toBe("alpha");
+    expect(grabLog?.path).toBe("/api?t=get");
+    expect(grabLog).not.toHaveProperty("guid");
+    expect(grabLogs).not.toContain(CLIENT_KEY);
+    expect(grabLogs).not.toContain("guid=");
+  } finally {
+    await alpha.stop();
+    await beta.stop();
+    await gamma.stop();
   }
 });
 

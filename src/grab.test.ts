@@ -68,6 +68,7 @@ function makeConfig(
     auth: { apiKeys: [CLIENT_KEY] },
     grabSecret: GRAB_SECRET,
     logLevel: "info",
+    logTitles: false,
     ...overrides,
   };
 }

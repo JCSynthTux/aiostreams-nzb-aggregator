@@ -24,9 +24,10 @@ Precedence: `PORT` overrides `server.port`; non-empty `LOG_LEVEL` overrides `log
 
 ## `logging`
 
-| Field   | Type                                | Default | Meaning                                                                                             |
-| ------- | ----------------------------------- | ------- | --------------------------------------------------------------------------------------------------- |
-| `level` | `debug`, `info`, `warn`, or `error` | `info`  | Minimum severity written to stdout as structured JSON lines. Overridden by a non-empty `LOG_LEVEL`. |
+| Field       | Type                                | Default | Meaning                                                                                                                                                                         |
+| ----------- | ----------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `level`     | `debug`, `info`, `warn`, or `error` | `info`  | Minimum severity written to stdout as structured JSON lines. Overridden by a non-empty `LOG_LEVEL`.                                                                             |
+| `logTitles` | boolean                             | `false` | When `true`, `/api` search request logs include the raw URL-decoded `q` title query. When `false`, only `qHash` (first 12 hex chars of SHA-256 of the decoded title) is logged. |
 
 ## `server`
 
@@ -117,6 +118,8 @@ aggregator:
 logging:
   # debug | info | warn | error; overridden by LOG_LEVEL.
   level: info
+  # Log raw `q` title queries in request logs (default false logs only qHash).
+  # logTitles: false
 
 indexers:
   - name: miatrix
@@ -248,7 +251,7 @@ The process logs `startup failed` and exits with code 1 **before binding any por
 - A configured enabled indexer has no matching non-empty `apiKey` in secrets.
 - `auth.apiKeys` is empty or contains a blank key.
 - `grabSecret` is missing, empty, or shorter than 32 characters (no ephemeral secret is generated).
-- `PORT` is not an integer from 1 to 65535, or `logging.level`/`LOG_LEVEL` is not `debug|info|warn|error`.
+- `PORT` is not an integer from 1 to 65535, `logging.level`/`LOG_LEVEL` is not `debug|info|warn|error`, or `logging.logTitles` is not a boolean.
 
 ## Search forwarding, merging and enclosure validation
 
@@ -278,6 +281,8 @@ An upstream enclosure URL is accepted only if it is an absolute `http`/`https` U
 
 ## Logging
 
-One JSON object per line on stdout with `ts`, `level`, `msg`, plus `method`, `path`, `status`, `duration_ms` for requests. `path` retains only the URL path and allowlisted query parameters `t`, `limit`, and `offset`; all other query parameters (including `apikey`, `guid`, and `q`) and all headers are dropped. Upstream failures log indexer name and reason without full upstream URLs or credentials.
+One JSON object per line on stdout with `ts`, `level`, `msg`, plus `method`, `path`, `status`, `duration_ms` for requests. `path` retains only the URL path and allowlisted query parameters `t`, `limit`, and `offset`; all other query parameters (including `apikey`, `guid`, and `q`) and all headers are dropped from `path`.
 
-The minimum emitted severity is `logging.level` (default `info`), overridden by a non-empty `LOG_LEVEL` environment variable. Lower-severity log lines are suppressed. See [`observability.md`](observability.md) for fields, levels, and all metrics.
+`/api` request log lines also carry structured search identity fields: `tvdbid`, `imdbid`, `tmdbid`, `season`, `ep`, `year`, and `cat` when present in the query; `qHash` (first 12 hex chars of SHA-256 of the URL-decoded `q`) whenever `q` is present; `items` (items returned) and `total` (merged total) plus per-indexer `indexers` outcomes for searches; and `indexer` for grabs. Raw `q` is logged in a `q` field only when `logging.logTitles` is `true` (default `false`). Correlate a known title with `printf '%s' '<title>' | sha256sum | cut -c1-12` (or `echo -n`), using the exact URL-decoded value including case and spacing. `apikey`, `guid`, headers, and upstream keys are never logged. See [`observability.md`](observability.md#request-log-lines) for field meanings.
+
+The minimum emitted severity is `logging.level` (default `info`), overridden by a non-empty `LOG_LEVEL` environment variable. Lower-severity log lines are suppressed. `logging.logTitles` (boolean, default `false`) controls raw title logging. Upstream failures log indexer name and reason without full upstream URLs or credentials. See [`observability.md`](observability.md) for fields, levels, and all metrics.

@@ -104,6 +104,7 @@ function makeConfig(
     auth: { apiKeys: [CLIENT_KEY] },
     grabSecret: GRAB_SECRET,
     logLevel: "info",
+    logTitles: false,
   };
 }
 
@@ -622,7 +623,12 @@ test("HTML 200 response (Cloudflare challenge) logs sanitized diagnostics withou
       mapParams({ t: "search", q: "x", apikey: "caller-secret-key" }),
       { publicOrigin: "https://nzb.example.com", callerKey: "caller-secret-key" },
     );
-    expect(result).toEqual({ items: [], offset: 0, total: 0 });
+    expect(result).toEqual({
+      items: [],
+      offset: 0,
+      total: 0,
+      outcomes: [{ indexer: "alpha", status: "error", items: 0, reason: "invalid_response" }],
+    });
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
     ).toBe(1);
@@ -713,7 +719,12 @@ test("valid RSS with zero items is a success with zero results", async () => {
       publicOrigin: "https://nzb.example.com",
       callerKey: CLIENT_KEY,
     });
-    expect(result).toEqual({ items: [], offset: 0, total: 0 });
+    expect(result).toEqual({
+      items: [],
+      offset: 0,
+      total: 0,
+      outcomes: [{ indexer: "alpha", status: "success", items: 0 }],
+    });
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
     ).toBeUndefined();
@@ -821,7 +832,12 @@ test("all items dropped for an unreachable enclosure host is a warn, not invalid
       publicOrigin: "https://nzb.example.com",
       callerKey: CLIENT_KEY,
     });
-    expect(result).toEqual({ items: [], offset: 0, total: 0 });
+    expect(result).toEqual({
+      items: [],
+      offset: 0,
+      total: 0,
+      outcomes: [{ indexer: "alpha", status: "success", items: 0 }],
+    });
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
     ).toBeUndefined();
@@ -922,7 +938,7 @@ test("offset beyond maxResults skips upstream calls and returns empty result", a
         callerKey: CLIENT_KEY,
       },
     );
-    expect(result).toEqual({ items: [], offset: 100, total: 0 });
+    expect(result).toEqual({ items: [], offset: 100, total: 0, outcomes: [] });
     expect(server.requests).toHaveLength(0);
     expect(harness.registry.get("aggregator_searches_total")).toBe(1);
     expect(harness.registry.get("aggregator_search_duration_seconds")).toBe(1);
@@ -1152,7 +1168,12 @@ test("search rejects upstream responses over the 32 MiB body cap as invalid_resp
       {},
       { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
     );
-    expect(result).toEqual({ items: [], offset: 0, total: 0 });
+    expect(result).toEqual({
+      items: [],
+      offset: 0,
+      total: 0,
+      outcomes: [{ indexer: "alpha", status: "error", items: 0, reason: "invalid_response" }],
+    });
     expect(connections).toBe(1);
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
@@ -1183,7 +1204,12 @@ test("search rejects upstream responses over the 32 MiB body cap as invalid_resp
       {},
       { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
     );
-    expect(result).toEqual({ items: [], offset: 0, total: 0 });
+    expect(result).toEqual({
+      items: [],
+      offset: 0,
+      total: 0,
+      outcomes: [{ indexer: "alpha", status: "error", items: 0, reason: "invalid_response" }],
+    });
     expect(pulls).toBeLessThan(100);
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
@@ -1286,6 +1312,11 @@ test("failure isolation: broken indexer omitted, malformed XML omitted, all fail
     );
     expect(result.total).toBe(2);
     expect(result.items.map((item) => item.title).sort()).toEqual(["One", "Two"]);
+    expect(result.outcomes).toEqual([
+      { indexer: "healthy", status: "success", items: 2 },
+      { indexer: "broken", status: "error", items: 0, reason: "http_status" },
+      { indexer: "garbled", status: "error", items: 0, reason: "invalid_response" },
+    ]);
     expect(harness.registry.get("aggregator_indexer_errors_total", ["broken", "http_status"])).toBe(
       1,
     );
@@ -1315,7 +1346,15 @@ test("failure isolation: broken indexer omitted, malformed XML omitted, all fail
         callerKey: CLIENT_KEY,
       },
     );
-    expect(empty).toEqual({ items: [], offset: 0, total: 0 });
+    expect(empty).toEqual({
+      items: [],
+      offset: 0,
+      total: 0,
+      outcomes: [
+        { indexer: "broken", status: "error", items: 0, reason: "http_status" },
+        { indexer: "garbled", status: "error", items: 0, reason: "invalid_response" },
+      ],
+    });
     expect(allFailHarness.registry.get("aggregator_searches_total")).toBe(1);
     expect(allFailHarness.registry.get("aggregator_search_duration_seconds")).toBe(1);
     expect(allFailHarness.registry.get("aggregator_active_upstream_requests", ["broken"])).toBe(0);

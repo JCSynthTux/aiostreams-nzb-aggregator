@@ -1,7 +1,7 @@
 import type { ResolvedIndexer, RuntimeConfig } from "./config";
 import { createGrabService } from "./grab";
 import { type Logger, sanitizeUpstreamDetail } from "./logger";
-import type { AggregatorMetrics } from "./metrics";
+import type { AggregatorMetrics, UpstreamErrorReason } from "./metrics";
 import {
   InvalidResponseError,
   type MappedItem,
@@ -34,10 +34,18 @@ export interface SearchContext {
   signal?: AbortSignal;
 }
 
+export interface IndexerOutcome {
+  indexer: string;
+  status: "success" | "error";
+  items: number;
+  reason?: UpstreamErrorReason;
+}
+
 export interface SearchResult {
   items: MappedItem[];
   offset: number;
   total: number;
+  outcomes: IndexerOutcome[];
 }
 
 export interface SearchServiceDeps {
@@ -485,12 +493,25 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
 
     try {
       if (pagination.skipUpstream) {
-        return { items: [], offset: pagination.offset, total: 0 };
+        return { items: [], offset: pagination.offset, total: 0, outcomes: [] };
       }
 
       const enabledIndexers = config.indexers.filter((indexer) => indexer.enabled);
 
-      const queryIndexer = async (indexer: ResolvedIndexer): Promise<MappedItem[]> => {
+      interface IndexerQueryResult {
+        items: MappedItem[];
+        outcome: IndexerOutcome;
+      }
+
+      const queryIndexer = async (indexer: ResolvedIndexer): Promise<IndexerQueryResult> => {
+        const failure = (reason: UpstreamErrorReason): IndexerQueryResult => ({
+          items: [],
+          outcome: { indexer: indexer.name, status: "error", items: 0, reason },
+        });
+        const success = (items: MappedItem[]): IndexerQueryResult => ({
+          items,
+          outcome: { indexer: indexer.name, status: "success", items: items.length },
+        });
         const indexerStartedAt = nowMs();
         let responseStatus: number | null = null;
         let responseContentType: string | null = null;
@@ -540,7 +561,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             indexer: indexer.name,
             reason: "invalid_response",
           });
-          return [];
+          return failure("invalid_response");
         }
 
         try {
@@ -559,7 +580,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               ...responseFields(),
               detail: "Upstream response had no body",
             });
-            return [];
+            return failure("invalid_response");
           }
           if (declaredContentLengthTooLarge(response.headers)) {
             await response.body.cancel().catch(() => {});
@@ -573,7 +594,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               ...responseFields(),
               detail: "Upstream response body exceeds size limit",
             });
-            return [];
+            return failure("invalid_response");
           }
 
           let xmlText: string;
@@ -587,7 +608,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
                 responseBodyBytes = error.bodyBytes;
               }
               logInvalidResponse(error);
-              return [];
+              return failure("invalid_response");
             }
             throw error;
           }
@@ -597,7 +618,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
           } catch (error) {
             if (error instanceof InvalidResponseError) {
               logInvalidResponse(error, xmlText);
-              return [];
+              return failure("invalid_response");
             }
             logInvalidResponse(
               new InvalidResponseError("Unexpected parser failure", {
@@ -606,7 +627,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               }),
               xmlText,
             );
-            return [];
+            return failure("invalid_response");
           }
 
           metrics.searchResultsTotal.inc(indexer.name, parsed.length);
@@ -656,9 +677,11 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               dropped,
             });
           }
-          return mapped;
+          return success(mapped);
         } catch (error) {
+          let failureReason: UpstreamErrorReason;
           if (error instanceof RedirectError) {
+            failureReason = "invalid_response";
             metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
             logger.warn("upstream search failed", {
               indexer: indexer.name,
@@ -670,8 +693,10 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               detail: sanitizeUpstreamDetail(error.message, [indexer.apiKey]),
             });
           } else if (error instanceof InvalidResponseError) {
+            failureReason = "invalid_response";
             logInvalidResponse(error);
           } else if (error instanceof UpstreamError) {
+            failureReason = error.reason;
             logger.warn("upstream search failed", {
               indexer: indexer.name,
               reason: error.reason,
@@ -682,6 +707,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               detail: sanitizeUpstreamDetail(error.message, [indexer.apiKey]),
             });
           } else {
+            failureReason = "network";
             metrics.indexerErrorsTotal.inc(indexer.name, "network");
             logger.warn("upstream search failed", {
               indexer: indexer.name,
@@ -693,7 +719,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               ),
             });
           }
-          return [];
+          return failure(failureReason);
         }
       };
 
@@ -701,9 +727,11 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
         enabledIndexers.map((indexer) => queryIndexer(indexer)),
       );
       const merged: DecoratedItem[] = [];
+      const outcomes: IndexerOutcome[] = [];
       let inputOrder = 0;
       for (const result of indexerResults) {
-        for (const item of result) {
+        outcomes.push(result.outcome);
+        for (const item of result.items) {
           merged.push(decorate(item, inputOrder));
           inputOrder += 1;
         }
@@ -718,6 +746,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
         items: page.map((entry) => entry.item),
         offset: pagination.offset,
         total,
+        outcomes,
       };
     } finally {
       metrics.searchDurationSeconds.observe(Math.max(0, (nowMs() - startedAt) / 1000));

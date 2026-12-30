@@ -109,6 +109,7 @@ test("defaults are applied when optional settings are omitted", () => {
   expect(config.auth.apiKeys).toEqual([CLIENT_KEY]);
   expect(config.grabSecret).toBe(GRAB_SECRET);
   expect(config.logLevel).toBe("info");
+  expect(config.logTitles).toBe(false);
   expect(config.indexers).toHaveLength(1);
   const alpha = config.indexers[0];
   expect(alpha).toMatchObject({
@@ -274,6 +275,34 @@ test("invalid logging.level fails startup naming the field and allowed values wi
     );
     expect(error.message).toContain("logging.level");
   });
+});
+
+test("logging.logTitles defaults to false and accepts boolean true", () => {
+  const defaultConfig = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  );
+  expect(defaultConfig.logTitles).toBe(false);
+
+  const enabledConfig = withFixture(
+    { config: baseConfig({ logging: { level: "info", logTitles: true } }), secrets: baseSecrets() },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(enabledConfig.logTitles).toBe(true);
+});
+
+test("invalid logging.logTitles fails startup naming the field without secrets", () => {
+  for (const bad of ["yes", "false", 1, null]) {
+    withFixture(
+      { config: baseConfig({ logging: { logTitles: bad } }), secrets: baseSecrets() },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("logging.logTitles");
+      },
+    );
+  }
 });
 
 test("resolved warn log level from config suppresses info request logs and keeps warnings", () => {

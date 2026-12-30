@@ -63,6 +63,7 @@ export interface RuntimeConfig {
   };
   grabSecret: string;
   logLevel: LogLevel;
+  logTitles: boolean;
 }
 
 export interface ConfigWarningLogger {
@@ -226,6 +227,7 @@ const AggregatorSchema = z.object({
 
 const LoggingSchema = z.object({
   level: z.enum(LOG_LEVELS, { error: "must be one of debug, info, warn, error" }).default("info"),
+  logTitles: z.boolean({ error: "must be a boolean" }).default(false),
 });
 
 const ConfigSchema = z.object({
@@ -468,6 +470,7 @@ export function loadRuntimeConfig(
     },
     grabSecret: secrets.grabSecret,
     logLevel,
+    logTitles: config.logging.logTitles,
   };
 
   if (logger) {

@@ -1,4 +1,17 @@
+import { createHash } from "node:crypto";
+
 export const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
+
+export const TITLE_HASH_LENGTH = 12;
+
+/**
+ * Hash a decoded search title query for privacy-preserving request logs:
+ * SHA-256 of the exact received value (UTF-8), truncated to 12 lowercase hex
+ * characters.
+ */
+export function hashSearchTitle(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, TITLE_HASH_LENGTH);
+}
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
 
@@ -198,25 +211,59 @@ export function createLogger(level: LogLevel, stream: WritableSink = process.std
   };
 }
 
+export interface IndexerOutcomeLog {
+  status: "success" | "error";
+  items?: number;
+  reason?: string;
+}
+
+/**
+ * Extra fields populated by route handlers for `/api` requests. Never put
+ * `apikey`, `guid`, headers, or raw titles here unless `logging.logTitles` is
+ * enabled by the caller.
+ */
+export interface RequestLogContext {
+  tvdbid?: string;
+  imdbid?: string;
+  tmdbid?: string;
+  season?: string;
+  ep?: string;
+  year?: string;
+  cat?: string;
+  qHash?: string;
+  q?: string;
+  items?: number;
+  total?: number;
+  indexer?: string;
+  indexers?: Record<string, IndexerOutcomeLog>;
+}
+
 export interface RequestLogInput {
   method: string;
   path: string;
   status: number;
   durationMs: number;
   level?: LogLevel;
+  context?: RequestLogContext;
 }
 
 /**
- * Emit a structured request log line with allowlist-redacted path and no
- * headers or credentials.
+ * Emit a structured request log line with allowlist-redacted path, optional
+ * search identity context, and no headers or credentials. Core fields
+ * (`method`, `path`, `status`, `duration_ms`) cannot be overridden by context.
  */
 export function logRequest(logger: Logger, input: RequestLogInput): void {
   const level = input.level ?? "info";
+  const context: LogFields = { ...(input.context ?? {}) };
+  for (const key of ["ts", "level", "msg", "method", "path", "status", "duration_ms"]) {
+    delete context[key];
+  }
   const fields: LogFields = {
     method: input.method,
     path: redactPath(input.path),
     status: input.status,
     duration_ms: input.durationMs,
+    ...context,
   };
   switch (level) {
     case "debug":

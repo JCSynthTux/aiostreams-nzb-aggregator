@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import {
   createLogger,
+  hashSearchTitle,
   type LogLevel,
   logRequest,
+  type RequestLogContext,
   redactPath,
   sanitizeUpstreamDetail,
   type WritableSink,
@@ -133,6 +135,65 @@ test("logRequest respects configured log level", () => {
   expect(capture.lines()).toHaveLength(0);
   logger.warn("warning", { detail: "kept" });
   expect(capture.lines()).toHaveLength(1);
+});
+
+test("hashSearchTitle hashes the exact decoded value to 12 lowercase hex characters", () => {
+  expect(hashSearchTitle("matrix")).toBe("6e00cd562cc2");
+  expect(hashSearchTitle("The Sopranos")).toBe("5451e7723393");
+  // Encoded input hashes differently: callers must pass the URL-decoded value.
+  expect(hashSearchTitle("The%20Sopranos")).toBe("fe48ca1e9115");
+  expect(hashSearchTitle("The Sopranos")).not.toBe(hashSearchTitle("the sopranos"));
+  expect(hashSearchTitle("The Sopranos")).toHaveLength(12);
+});
+
+test("logRequest merges search context and never lets it override core fields or leak secrets", () => {
+  const capture = captureSink();
+  const logger = createLogger("info", capture.sink);
+  const context = {
+    tvdbid: "75299",
+    season: "2",
+    ep: "9",
+    qHash: "5451e7723393",
+    items: 1,
+    total: 4,
+    indexers: {
+      alpha: { status: "success", items: 1 },
+      beta: { status: "error", reason: "timeout" },
+    },
+    status: 999,
+    path: "/evil",
+    method: "POST",
+    duration_ms: 1,
+  } as unknown as RequestLogContext;
+  logRequest(logger, {
+    method: "GET",
+    path: "/api?t=tvsearch&q=Sopranos&guid=guid-token&apikey=secret-key",
+    status: 200,
+    durationMs: 7,
+    context,
+  });
+  const lines = capture.lines() as Array<Record<string, unknown>>;
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toMatchObject({
+    msg: "request",
+    method: "GET",
+    path: "/api?t=tvsearch",
+    status: 200,
+    duration_ms: 7,
+    tvdbid: "75299",
+    season: "2",
+    ep: "9",
+    qHash: "5451e7723393",
+    items: 1,
+    total: 4,
+    indexers: {
+      alpha: { status: "success", items: 1 },
+      beta: { status: "error", reason: "timeout" },
+    },
+  });
+  expect(capture.raw()).not.toContain("Sopranos");
+  expect(capture.raw()).not.toContain("guid-token");
+  expect(capture.raw()).not.toContain("secret-key");
 });
 
 test("logger keeps JSON valid even with fields containing special characters", () => {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { XMLParser } from "fast-xml-parser";
 import { DEFAULT_CATS, type ResolvedIndexer, type RuntimeConfig } from "./config";
-import { createLogger, type WritableSink } from "./logger";
+import { createLogger, type LogLevel, type WritableSink } from "./logger";
 import { xmlEscape } from "./newznab";
 import { type App, type AppDeps, createApp, createRuntimeDeps } from "./server";
 
@@ -113,7 +113,7 @@ interface Harness {
   cleanup(): Promise<void>;
 }
 
-function createHarness(): Harness {
+function createHarness(options: { logLevel?: LogLevel; logTitles?: boolean } = {}): Harness {
   const alpha = startFakeUpstream();
   const beta = startFakeUpstream();
   const alphaIndexer: ResolvedIndexer = {
@@ -158,7 +158,8 @@ function createHarness(): Harness {
     indexers: [alphaIndexer, betaIndexer],
     auth: { apiKeys: [CLIENT_KEY] },
     grabSecret: GRAB_SECRET,
-    logLevel: "error",
+    logLevel: options.logLevel ?? "error",
+    logTitles: options.logTitles ?? false,
   };
   let buffer = "";
   const sink: WritableSink = {
@@ -167,7 +168,7 @@ function createHarness(): Harness {
       return true;
     },
   };
-  const logger = createLogger("error", sink);
+  const logger = createLogger(config.logLevel, sink);
   const deps = createRuntimeDeps(config, logger);
   const app = createApp(deps);
   return {
@@ -220,6 +221,13 @@ interface ParsedRss {
   channel: Record<string, unknown>;
   items: Array<Record<string, unknown>>;
   response: Record<string, unknown>;
+}
+
+function parseJsonLines(text: string): Array<Record<string, unknown>> {
+  return text
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
 function parseRss(xml: string): ParsedRss {
@@ -1053,5 +1061,101 @@ test("AIOStreams-shape smoke: parsed caps, tvsearch with apikey last, nzb enclos
     expect(grabRequest?.url.searchParams.get("i")).toBe("1");
   } finally {
     await harness.cleanup();
+  }
+});
+
+test("request logs record search identity and per-indexer outcomes, gating raw titles on logTitles", async () => {
+  const harness = createHarness({ logLevel: "info" });
+  try {
+    harness.alpha.setHandler((_request, url) => {
+      if (url.pathname === "/api") {
+        return new Response(
+          rssFeed(
+            [
+              {
+                title: "The.Sopranos.S02E09",
+                guid: "sop-1",
+                size: "123456",
+                enclosureUrl: `${harness.alpha.origin}/nzb/sop-1.nzb`,
+              },
+            ],
+            harness.alpha.origin,
+          ),
+          { status: 200, headers: { "Content-Type": "application/xml" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    harness.beta.setHandler(() => new Response("upstream down", { status: 503 }));
+
+    const response = await harness.app.request(
+      searchPath({ t: "tvsearch", tvdbid: "75299", season: "2", ep: "9", q: "The Sopranos" }),
+    );
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+    expect(xml).toContain("The.Sopranos.S02E09");
+
+    const logs = harness.logs();
+    expect(logs).not.toContain("The Sopranos");
+    expect(logs).not.toContain(CLIENT_KEY);
+    expect(logs).not.toContain(ALPHA_KEY);
+    expect(logs).not.toContain(BETA_KEY);
+    const searchLog = parseJsonLines(logs).find(
+      (line) =>
+        line.msg === "request" && typeof line.path === "string" && line.path.includes("t=tvsearch"),
+    );
+    expect(searchLog).toMatchObject({
+      tvdbid: "75299",
+      season: "2",
+      ep: "9",
+      qHash: "5451e7723393",
+      items: 1,
+      total: 1,
+      indexers: {
+        alpha: { status: "success", items: 1 },
+        beta: { status: "error", reason: "http_status" },
+      },
+    });
+    expect(searchLog).not.toHaveProperty("q");
+    expect(searchLog).not.toHaveProperty("guid");
+    expect(String(searchLog?.path)).toBe("/api?t=tvsearch");
+  } finally {
+    await harness.cleanup();
+  }
+
+  const rawHarness = createHarness({ logLevel: "info", logTitles: true });
+  try {
+    rawHarness.alpha.setHandler((_request, url) => {
+      if (url.pathname === "/api") {
+        return new Response(
+          rssFeed(
+            [
+              {
+                title: "The.Sopranos.S02E09",
+                guid: "sop-1",
+                size: "123456",
+                enclosureUrl: `${rawHarness.alpha.origin}/nzb/sop-1.nzb`,
+              },
+            ],
+            rawHarness.alpha.origin,
+          ),
+          { status: 200, headers: { "Content-Type": "application/xml" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const response = await rawHarness.app.request(searchPath({ t: "search", q: "The Sopranos" }));
+    expect(response.status).toBe(200);
+    await response.text();
+    const rawLogs = rawHarness.logs();
+    expect(rawLogs).toContain("The Sopranos");
+    const rawRequestLog = parseJsonLines(rawLogs).find(
+      (line) =>
+        line.msg === "request" && typeof line.path === "string" && line.path.includes("t=search"),
+    );
+    expect(rawRequestLog?.q).toBe("The Sopranos");
+    expect(rawRequestLog?.qHash).toBe("5451e7723393");
+  } finally {
+    await rawHarness.cleanup();
   }
 });

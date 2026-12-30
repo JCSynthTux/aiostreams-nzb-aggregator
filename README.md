@@ -150,13 +150,20 @@ LOG_LEVEL=debug bun run start
   "level": "info",
   "msg": "request",
   "method": "GET",
-  "path": "/api?t=movie&limit=100&offset=0",
+  "path": "/api?t=tvsearch&limit=100&offset=0",
   "status": 200,
-  "duration_ms": 412
+  "duration_ms": 412,
+  "tvdbid": "75299",
+  "season": "2",
+  "ep": "9",
+  "qHash": "5451e7723393",
+  "items": 40,
+  "total": 87,
+  "indexers": { "althub": { "status": "success", "items": 40 } }
 }
 ```
 
-Request paths keep only `t`, `limit`, and `offset`; `apikey`, `guid`, `q` and headers are never logged. See [`docs/observability.md`](docs/observability.md) for log fields and PromQL alerts.
+Request paths keep only `t`, `limit`, and `offset`; `apikey`, `guid`, `q` and headers are never logged in `path`. `/api` request lines add search identity (`tvdbid`/`imdbid`/`tmdbid`, `season`, `ep`, `year`, `cat`), `items`, `total`, per-indexer `indexers` outcomes, grab `indexer`, and `qHash` (SHA-256 prefix of the decoded title; raw `q` only when `logging.logTitles: true`). See [`docs/observability.md`](docs/observability.md) for log fields and PromQL alerts.
 
 ## Releasing
 
