@@ -112,6 +112,8 @@ scrape_configs:
 
 Because metrics share port 8080 with the Newznab API, a Kubernetes `NetworkPolicy` cannot filter by URL path. The example `networkpolicy.yaml` restricts ingress on port 8080 to the ingress controller (`ingress-nginx` namespace) and monitoring namespaces so other pods cannot reach `/metrics` (or the API). Adjust the namespace labels to your cluster. If you need path-level restriction for `/metrics`, put a reverse proxy in front of the Service or scrape over a separate network path. Metrics are per-process; scrape all replicas and aggregate in Prometheus (see [`observability.md`](observability.md)).
 
+A bundled Grafana dashboard for these metrics lives in [`deploy/grafana/`](../deploy/grafana/) with provisioning examples and a `grafana_dashboard: "1"` ConfigMap for kube-prometheus-stack; see [Grafana dashboard](observability.md#grafana-dashboard).
+
 ### Scaling replicas
 
 Run as many replicas as needed behind the Service. Requirements:

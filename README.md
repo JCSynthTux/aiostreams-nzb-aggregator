@@ -134,7 +134,7 @@ If AIOStreams uses its own addon proxy (`ADDON_PROXY` / `ADDON_PROXY_CONFIG`), e
 | `aggregator_grabs_total`                      | counter   | `indexer`           | Successful NZB grabs — which indexer supplies the most NZBs. |
 | `aggregator_grab_duration_seconds`            | histogram | `indexer`           | Grab duration.                                               |
 
-Full metric and label semantics: [`docs/observability.md`](docs/observability.md).
+Full metric and label semantics: [`docs/observability.md`](docs/observability.md). A bundled Grafana dashboard with provisioning examples is included — see [Grafana dashboard](docs/observability.md#grafana-dashboard).
 
 ## Observability
 

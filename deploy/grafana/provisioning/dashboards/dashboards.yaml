@@ -1,0 +1,17 @@
+# Example Grafana dashboard provider for aiostreams-nzb-aggregator.
+#
+# Mount this file at /etc/grafana/provisioning/dashboards/dashboards.yaml and
+# mount deploy/grafana/dashboards at /var/lib/grafana/dashboards (read-only is
+# fine). Adjust the folder or path to match your Grafana setup.
+apiVersion: 1
+providers:
+  - name: aiostreams-nzb-aggregator
+    orgId: 1
+    folder: AIOStreams
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

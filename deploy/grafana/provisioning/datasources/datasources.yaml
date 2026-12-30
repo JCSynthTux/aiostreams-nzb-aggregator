@@ -1,0 +1,18 @@
+# Example Grafana datasource provisioning for the bundled dashboard.
+#
+# Mount at /etc/grafana/provisioning/datasources/datasources.yaml.
+#
+# This file is intentionally all comments so it is safe to mount alongside an
+# existing Grafana setup. The dashboard uses a DS_PROMETHEUS datasource
+# variable, so any Prometheus datasource can be selected in the UI without
+# editing the dashboard. Uncomment the block below to also provision a
+# Prometheus datasource (adjust the name and URL for your cluster):
+#
+# apiVersion: 1
+# datasources:
+#   - name: Prometheus
+#     type: prometheus
+#     access: proxy
+#     url: http://prometheus.monitoring.svc:9090
+#     isDefault: true
+#     editable: false

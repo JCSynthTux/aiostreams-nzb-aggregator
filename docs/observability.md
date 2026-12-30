@@ -31,6 +31,18 @@ All histograms use the default buckets `0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5
 
 Not counted as errors: valid RSS with zero items (success, zero results), and items dropped only because their enclosure host is not the indexer origin or in `grabHosts` (logged as `droppedItems` warnings instead).
 
+## Grafana dashboard
+
+A bundled Grafana 10/11 dashboard for these metrics lives at [`deploy/grafana/dashboards/aiostreams-nzb-aggregator.json`](../deploy/grafana/dashboards/aiostreams-nzb-aggregator.json). It uses a `DS_PROMETHEUS` datasource variable and `instance`/`indexer` filters, and every panel query references only metric families documented above. Panels cover header stats (search rate, NZB grabs total, upstream requests total, upstream error ratio, active upstream requests), search latency p50/p90/p99, upstream request latency p50/p90 per indexer, requests per indexer by status, errors per indexer by reason, results per indexer and 24h results share, top indexers by 24h NZB grabs and grab rate per indexer, grab latency p50/p90/p99, active upstream requests per indexer, and a 24h error table by indexer and reason.
+
+**Import via UI:** In Grafana, open **Dashboards → New → Import**, upload the JSON file, and select your Prometheus datasource for `DS_PROMETHEUS`.
+
+**Provision via files:** Mount `deploy/grafana/dashboards/` at `/var/lib/grafana/dashboards` and [`deploy/grafana/provisioning/dashboards/dashboards.yaml`](../deploy/grafana/provisioning/dashboards/dashboards.yaml) at `/etc/grafana/provisioning/dashboards/dashboards.yaml` (adjust the path in the provider file to match). An optional commented Prometheus datasource example is in [`deploy/grafana/provisioning/datasources/datasources.yaml`](../deploy/grafana/provisioning/datasources/datasources.yaml). See [`deploy/grafana/README.md`](../deploy/grafana/README.md) for a container mount example.
+
+**Kubernetes / kube-prometheus-stack:** Apply [`deploy/grafana/dashboard-configmap.yaml`](../deploy/grafana/dashboard-configmap.yaml). It carries the `grafana_dashboard: "1"` label, so the kube-prometheus-stack Grafana sidecar loads the dashboard automatically. For Helm-managed Grafana, you can alternatively mount it via `grafana.dashboardProviders` and `grafana.dashboardsConfigMaps`; both Helm fragments are shown in [`deploy/grafana/README.md`](../deploy/grafana/README.md). The ConfigMap is generated from the dashboard JSON — edit the JSON, then run `bun run scripts/gen-dashboard-configmap.ts`; `scripts/grafana-dashboard.test.ts` fails if the two drift apart or if a panel references a metric not defined in `src/metrics.ts`.
+
+> Screenshot placeholder: a Grafana screenshot of the dashboard can be added here once available; no image is bundled with the repository.
+
 ## Logging
 
 Logs are one JSON object per line on stdout. Every line has `ts` (ISO-8601 UTC), `level`, `msg`, plus event-specific fields.
