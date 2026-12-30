@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.7.0] - 2026-12-30
+
+### Added
+
+- **search:** infer release audio and subtitle languages from titles (opt-in) ([b727900](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/b727900e7927365754de345b0cd3a771ac80d291))
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed
