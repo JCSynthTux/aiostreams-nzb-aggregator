@@ -391,3 +391,30 @@ test("quota store metrics are absent when quotas are not configured and helpers 
   const withStore = createAggregatorMetrics(registry, { quotaStore: true });
   expect(() => withStore.quotaStoreErrorsTotal.inc("other" as "reserve")).toThrow();
 });
+
+test("unlimited quota limit renders as +Inf and counted:false omits the used series", () => {
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry, {
+    indexers: ["alpha"],
+    quotas: [
+      { indexer: "alpha", unit: "api", counted: true },
+      { indexer: "alpha", unit: "nzb", counted: false },
+    ],
+  });
+  metrics.indexerQuotaLimit.set("alpha", "api", Number.POSITIVE_INFINITY);
+  metrics.indexerQuotaUsed.set("alpha", "api", 7);
+  metrics.indexerQuotaExhausted.set("alpha", "api", 0);
+  metrics.indexerQuotaResetsAtSeconds.set("alpha", "api", 1800000000);
+  metrics.indexerQuotaLimit.set("alpha", "nzb", Number.POSITIVE_INFINITY);
+  metrics.indexerQuotaExhausted.set("alpha", "nzb", 0);
+  metrics.indexerQuotaResetsAtSeconds.set("alpha", "nzb", 1800000000);
+
+  const rendered = registry.render();
+  expect(rendered).toContain('aggregator_indexer_quota_limit{indexer="alpha",unit="api"} +Inf');
+  expect(rendered).toContain('aggregator_indexer_quota_used{indexer="alpha",unit="api"} 7');
+  expect(rendered).toContain('aggregator_indexer_quota_limit{indexer="alpha",unit="nzb"} +Inf');
+  expect(rendered).not.toContain('aggregator_indexer_quota_used{indexer="alpha",unit="nzb"}');
+  expect(registry.get("aggregator_indexer_quota_limit", ["alpha", "api"])).toBe(
+    Number.POSITIVE_INFINITY,
+  );
+});

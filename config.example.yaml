@@ -106,11 +106,13 @@ aggregator:
     # Must be `high` or `medium`. Default: high.
     minConfidence: high
 
-  # Optional default quota fields merged UNDER each indexer's `quotas.<unit>`
-  # entries; indexer values win field by field. Only units present under an
-  # indexer's `quotas` are enabled. Tracking enabled quotas requires `redisUrl`
-  # in secrets.yaml. `reset` currently only accepts `daily`; `resetTime` is
-  # HH:MM (24-hour) in `timezone` (IANA name, default UTC).
+  # Optional default quota fields merged UNDER each indexer's finite
+  # `quotas.<unit>` entries; indexer values win field by field. Only units
+  # present under an indexer's `quotas` are enabled. Finite limits require
+  # `redisUrl` in secrets.yaml; unlimited units count usage only when `redisUrl`
+  # is set. `reset` currently only accepts `daily`; `resetTime` is HH:MM
+  # (24-hour) in `timezone` (IANA name, default UTC). Unlimited units use the
+  # matching unit's `resetTime`/`timezone` for the metric window when present.
   # quotaDefaults:
   #   api: { limit: 1000, reset: daily, resetTime: "00:00", timezone: "UTC" }
   #   nzb: { limit: 500, reset: daily, resetTime: "00:00", timezone: "UTC" }
@@ -190,11 +192,15 @@ indexers:
     # maxUpstreamLimit: 100
     # Optional per-indexer daily quotas (api = search page requests, nzb =
     # grab downloads). Omitted fields fall back to aggregator.quotaDefaults,
-    # then timezone defaults to UTC. Requires redisUrl in secrets.yaml when
-    # this indexer is enabled.
+    # then timezone defaults to UTC. Finite limits require redisUrl in
+    # secrets.yaml when this indexer is enabled.
+    # Mark a unit unlimited with `unlimited` (never skipped; usage counted in
+    # Redis when a store exists, metric limit exported as +Inf), or both units
+    # with `quotas: unlimited`. Do not write `limit: unlimited` (rejected).
+    # Mixed VIP-indexer example: capped API requests, unlimited grabs.
     # quotas:
     #   api: { limit: 1000, reset: daily, resetTime: "00:00", timezone: "Africa/Johannesburg" }
-    #   nzb: { limit: 500, reset: daily, resetTime: "00:00", timezone: "Africa/Johannesburg" }
+    #   nzb: unlimited
   # Example 2: an AltHub-like Newznab indexer (placeholder host).
   - name: althub-example
     url: https://api.althub.example.com

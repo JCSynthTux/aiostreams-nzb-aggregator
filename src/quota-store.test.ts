@@ -7,7 +7,7 @@ import {
   type QuotaStoreTarget,
   quotaKey,
 } from "./quota-store";
-import { dailyWindow } from "./quota-window";
+import { dailyWindow, UNLIMITED_LIMIT } from "./quota-window";
 
 function captureLogger(): {
   logger: ReturnType<typeof createLogger>;
@@ -330,6 +330,102 @@ test.skipIf(!CAN_RUN_REDIS)(
     expect(upChanges).toEqual([false, true]);
     expect(logs()).toContain("quota store recovered");
     raw.close();
+    await store.close();
+  },
+);
+
+test("memory store counts unlimited units without denying and markExhausted preserves usage", async () => {
+  let now = Date.parse("2026-06-15T10:00:00Z");
+  const store = createMemoryQuotaStore({ now: () => now });
+  const window = {
+    unit: "api" as const,
+    limit: UNLIMITED_LIMIT,
+    ...dailyWindow(Math.floor(now / 1000), "00:00", "UTC"),
+  };
+
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    expect(await store.reserve("alpha", window)).toEqual({
+      ok: true,
+      used: attempt,
+      storeUp: true,
+    });
+  }
+  expect(await store.getStatus("alpha", "api")).toMatchObject({
+    limit: UNLIMITED_LIMIT,
+    used: 5,
+    exhausted: false,
+  });
+
+  await store.markExhausted("alpha", window);
+  expect(await store.getStatus("alpha", "api")).toMatchObject({
+    limit: UNLIMITED_LIMIT,
+    used: 5,
+    exhausted: true,
+  });
+  expect(await store.reserve("alpha", window)).toEqual({ ok: false, used: 5, storeUp: true });
+
+  now = (window.resetsAt + 60) * 1000;
+  const nextWindow = {
+    unit: "api" as const,
+    limit: UNLIMITED_LIMIT,
+    ...dailyWindow(Math.floor(now / 1000), "00:00", "UTC"),
+  };
+  expect(await store.reserve("alpha", nextWindow)).toEqual({ ok: true, used: 1, storeUp: true });
+  expect(await store.getStatus("alpha", "api")).toMatchObject({ used: 1, exhausted: false });
+});
+
+test.skipIf(!CAN_RUN_REDIS)(
+  "redis store counts unlimited units without denying and markExhausted keeps usage",
+  async () => {
+    const { logger } = captureLogger();
+    const indexer = uniqueIndexer("unlimited");
+    const nowMs = Date.parse("2026-06-15T10:00:00Z");
+    const target: QuotaStoreTarget = {
+      ...TARGET,
+      indexer,
+      limit: UNLIMITED_LIMIT,
+      unit: "api",
+    };
+    const store = createRedisQuotaStore(redisUrl, {
+      logger,
+      timeoutMs: 500,
+      now: () => nowMs,
+      targets: [target],
+    });
+    const window = {
+      unit: "api" as const,
+      limit: UNLIMITED_LIMIT,
+      ...dailyWindow(Math.floor(nowMs / 1000), "00:00", "UTC"),
+    };
+    expect(await store.reserve(indexer, window)).toEqual({ ok: true, used: 1, storeUp: true });
+    expect(await store.reserve(indexer, window)).toEqual({ ok: true, used: 2, storeUp: true });
+    expect(await store.reserve(indexer, window)).toEqual({ ok: true, used: 3, storeUp: true });
+    expect(await store.getStatus(indexer, "api")).toMatchObject({
+      limit: UNLIMITED_LIMIT,
+      used: 3,
+      exhausted: false,
+    });
+
+    await store.markExhausted(indexer, window);
+    expect(await store.getStatus(indexer, "api")).toMatchObject({
+      limit: UNLIMITED_LIMIT,
+      used: 3,
+      exhausted: true,
+    });
+    expect(await store.reserve(indexer, window)).toEqual({ ok: false, used: 3, storeUp: true });
+
+    const fresh = createRedisQuotaStore(redisUrl, {
+      logger,
+      timeoutMs: 500,
+      now: () => nowMs,
+      targets: [target],
+    });
+    await fresh.refresh();
+    expect(await fresh.getStatus(indexer, "api")).toMatchObject({
+      limit: UNLIMITED_LIMIT,
+      exhausted: true,
+    });
+    await fresh.close();
     await store.close();
   },
 );

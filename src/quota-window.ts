@@ -1,5 +1,12 @@
 export type QuotaUnit = "api" | "nzb";
 
+/**
+ * Wire-level cap passed to the quota Lua scripts for unlimited units: 2^53 - 1
+ * (Number.MAX_SAFE_INTEGER). Reservations still INCR the counter for usage
+ * metrics but can never legitimately reach the sentinel and are never denied.
+ */
+export const UNLIMITED_LIMIT = 9007199254740991;
+
 export interface DailyWindow {
   /** Unix seconds of the current window start (inclusive). */
   windowStart: number;

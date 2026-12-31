@@ -15,9 +15,15 @@ interface Panel {
   type: string;
   datasource?: { type?: string; uid?: string };
   fieldConfig?: {
-    defaults?: { min?: number; noValue?: string; custom?: { spanNulls?: boolean | number } };
+    defaults?: {
+      min?: number;
+      noValue?: string;
+      mappings?: Array<{ type?: string; options?: Record<string, { text?: string }> }>;
+      custom?: { spanNulls?: boolean | number };
+    };
   };
   targets?: Target[];
+  transformations?: Array<{ id?: string; options?: Record<string, unknown> }>;
 }
 
 interface Variable {
@@ -118,7 +124,7 @@ describe("Grafana dashboard", () => {
     expect(dashboard.schemaVersion).toBeGreaterThanOrEqual(39);
     expect(dashboard.refresh).toBe("30s");
     expect(dashboard.time).toEqual({ from: "now-6h", to: "now" });
-    expect(dashboard.panels.length).toBe(22);
+    expect(dashboard.panels.length).toBe(23);
 
     const variables = dashboard.templating.list;
     const datasource = variables.find((variable) => variable.type === "datasource");
@@ -240,6 +246,36 @@ describe("Grafana dashboard", () => {
     const errorRatioExpr = errorRatio?.targets?.[0]?.expr ?? "";
     expect(errorRatioExpr).toContain("clamp_min(");
     expect(errorRatioExpr).toContain("[5m]");
+  });
+
+  test("unlimited quota targets are excluded from percentage panels and shown as unlimited in the limits table", () => {
+    for (const title of ["API quota used %", "NZB quota used %"]) {
+      const panel = dashboard.panels.find((entry) => entry.title === title);
+      expect(panel).toBeDefined();
+      const expr = panel?.targets?.[0]?.expr ?? "";
+      expect(expr).toContain("aggregator_indexer_quota_used");
+      expect(expr).toContain("aggregator_indexer_quota_limit");
+      expect(expr).toContain("and on(instance, indexer, unit)");
+      expect(expr).toContain("< Inf");
+      expect(expr).toContain("clamp_min(");
+    }
+
+    const limits = dashboard.panels.find((panel) => panel.title === "Quota limits");
+    expect(limits).toBeDefined();
+    expect(limits?.type).toBe("table");
+    const exprs = (limits?.targets ?? []).map((target) => target.expr ?? "");
+    expect(exprs.some((expr) => expr.includes("aggregator_indexer_quota_limit"))).toBe(true);
+    expect(exprs.some((expr) => expr.includes("aggregator_indexer_quota_used"))).toBe(true);
+    const mappings = limits?.fieldConfig?.defaults?.mappings ?? [];
+    const unlimitedMapping = mappings.find((mapping) => mapping.options?.["+Inf"] !== undefined);
+    expect(unlimitedMapping?.options?.["+Inf"]?.text).toBe("unlimited");
+    expect(unlimitedMapping?.type).toBe("value");
+    const transformationIds = (limits?.transformations ?? []).map((entry) => entry.id);
+    expect(transformationIds).toContain("merge");
+    expect(transformationIds).toContain("organize");
+    const organize = limits?.transformations?.find((entry) => entry.id === "organize");
+    expect(JSON.stringify(organize?.options)).toContain('"Limit"');
+    expect(JSON.stringify(organize?.options)).toContain('"Used"');
   });
 
   test("ConfigMap embeds the dashboard JSON verbatim with the Grafana label", () => {

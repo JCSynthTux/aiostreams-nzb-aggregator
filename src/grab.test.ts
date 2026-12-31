@@ -1347,3 +1347,121 @@ test("NZB XML responses still stream through the grab body classifier unchanged"
     await server.stop(true);
   }
 });
+
+test("exhausted finite api quota does not block unlimited nzb grabs", async () => {
+  const nowMs = Date.parse("2026-06-15T10:00:00Z");
+  let hits = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      hits += 1;
+      return new Response("NZB-DATA", {
+        status: 200,
+        headers: { "Content-Type": "application/x-nzb" },
+      });
+    },
+  });
+  try {
+    const apiQuota = { limit: 1, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+    const nzbQuota = { limit: null, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+    const indexer = makeIndexer(`http://127.0.0.1:${server.port}`, {
+      quotas: { api: apiQuota, nzb: nzbQuota },
+    });
+    const config = makeConfig(indexer);
+    const harness = createQuotaGrabHarness(
+      config,
+      indexer,
+      [
+        { indexer: "alpha", unit: "api", quota: apiQuota },
+        { indexer: "alpha", unit: "nzb", quota: nzbQuota },
+      ],
+      () => nowMs,
+    );
+
+    const apiAllowed = await harness.quotas.reserve("alpha", "api");
+    expect(apiAllowed?.allowed).toBe(true);
+    const apiDenied = await harness.quotas.reserve("alpha", "api");
+    expect(apiDenied?.allowed).toBe(false);
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const token = harness.service.signTarget({
+        indexer,
+        url: `http://127.0.0.1:${server.port}/nzb/${attempt}`,
+      });
+      const result = await harness.service.handleGrab(token);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(await readBodyText(result.body)).toBe("NZB-DATA");
+      }
+    }
+    expect(hits).toBe(3);
+    expect(harness.registry.get("aggregator_indexer_quota_limit", ["alpha", "nzb"])).toBe(
+      Number.POSITIVE_INFINITY,
+    );
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["alpha", "nzb"])).toBe(3);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "nzb"])).toBe(0);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "api"])).toBe(1);
+    expect(harness.registry.render()).toContain(
+      'aggregator_indexer_quota_limit{indexer="alpha",unit="nzb"} +Inf',
+    );
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("in-band grab quota error on an unlimited nzb unit is honoured with configured unlimited warning", async () => {
+  const nowMs = Date.parse("2026-06-15T10:00:00Z");
+  let hits = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      hits += 1;
+      return new Response(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<error code="500" description="NZB download limit reached"/>',
+        { status: 200, headers: { "Content-Type": "application/xml" } },
+      );
+    },
+  });
+  try {
+    const nzbQuota = { limit: null, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+    const indexer = makeIndexer(`http://127.0.0.1:${server.port}`, {
+      quotas: { nzb: nzbQuota },
+    });
+    const config = makeConfig(indexer);
+    const harness = createQuotaGrabHarness(
+      config,
+      indexer,
+      [{ indexer: "alpha", unit: "nzb", quota: nzbQuota }],
+      () => nowMs,
+    );
+    const token = harness.service.signTarget({
+      indexer,
+      url: `http://127.0.0.1:${server.port}/nzb/1`,
+    });
+
+    const first = await harness.service.handleGrab(token);
+    expect(first.ok).toBe(false);
+    if (!first.ok) {
+      expect(first.status).toBe(200);
+      expect(first.errorXml).toContain('<error code="900"');
+      expect(first.errorXml).toContain("Indexer quota exceeded (nzb)");
+      expect(first.errorXml).toContain("2026-06-16T00:00:00+00:00");
+    }
+    expect(hits).toBe(1);
+    expect(harness.registry.get("aggregator_indexer_quota_limit", ["alpha", "nzb"])).toBe(
+      Number.POSITIVE_INFINITY,
+    );
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["alpha", "nzb"])).toBe(1);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "nzb"])).toBe(1);
+    const logs = harness.rawLogs();
+    expect(logs).toContain("upstream reported quota limit for unlimited unit");
+    expect(logs).toContain('"configured":"unlimited"');
+    expect(logs).toContain('"limit":"unlimited"');
+
+    const second = await harness.service.handleGrab(token);
+    expect(second.ok).toBe(false);
+    expect(hits).toBe(1);
+  } finally {
+    await server.stop(true);
+  }
+});

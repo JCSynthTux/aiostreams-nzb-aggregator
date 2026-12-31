@@ -1,10 +1,11 @@
 import { type Logger, sanitizeUpstreamDetail } from "./logger";
-import { dailyWindow, type QuotaUnit } from "./quota-window";
+import { dailyWindow, type QuotaUnit, UNLIMITED_LIMIT } from "./quota-window";
 
 export type QuotaStoreOp = "reserve" | "mark" | "refresh";
 
 export interface QuotaWindow {
   unit: QuotaUnit;
+  /** Effective cap; `UNLIMITED_LIMIT` for unlimited units (count-only, never denied). */
   limit: number;
   /** Unix seconds of the current window start. */
   windowStart: number;
@@ -58,6 +59,10 @@ function statusKey(indexer: string, unit: QuotaUnit): string {
   return JSON.stringify([indexer, unit]);
 }
 
+function isUnlimitedLimit(limit: number): boolean {
+  return limit === UNLIMITED_LIMIT;
+}
+
 export function quotaKey(indexer: string, unit: QuotaUnit, windowStart: number): string {
   return `agg:quota:${indexer}:${unit}:${windowStart}`;
 }
@@ -104,19 +109,23 @@ export function createMemoryQuotaStore(options: MemoryQuotaStoreOptions = {}): Q
     async reserve(indexer: string, window: QuotaWindow): Promise<QuotaReserveResult> {
       const existing = getLive(indexer, window.unit);
       const entry = normaliseEntry(existing, window);
-      if (entry.used >= window.limit) {
+      const unlimited = isUnlimitedLimit(window.limit);
+      const exhausted = unlimited ? entry.exhausted : entry.used >= window.limit;
+      if (exhausted) {
         entries.set(statusKey(indexer, window.unit), { ...entry, exhausted: true });
         return { ok: false, used: entry.used, storeUp: true };
       }
       entry.used += 1;
-      entry.exhausted = entry.used >= window.limit;
+      entry.exhausted = unlimited ? false : entry.used >= window.limit;
       entries.set(statusKey(indexer, window.unit), entry);
       return { ok: true, used: entry.used, storeUp: true };
     },
     async markExhausted(indexer: string, window: QuotaWindow): Promise<void> {
       const existing = getLive(indexer, window.unit);
       const entry = normaliseEntry(existing, window);
-      entry.used = Math.max(entry.used, window.limit);
+      if (!isUnlimitedLimit(window.limit)) {
+        entry.used = Math.max(entry.used, window.limit);
+      }
       entry.exhausted = true;
       entries.set(statusKey(indexer, window.unit), entry);
     },
@@ -283,11 +292,22 @@ export function createRedisQuotaStore(
         const raw = values[index];
         const parsed =
           raw === null || raw === undefined ? 0 : Number.parseInt(String(raw), 10) || 0;
-        const used = Math.max(0, parsed);
+        const unlimited = isUnlimitedLimit(target.limit);
+        const markedExhausted = unlimited && parsed >= UNLIMITED_LIMIT;
+        let used = Math.max(0, parsed);
+        if (markedExhausted) {
+          const previous = mirror.get(statusKey(target.indexer, target.unit));
+          used =
+            previous &&
+            previous.windowStart === window.windowStart &&
+            previous.used < UNLIMITED_LIMIT
+              ? previous.used
+              : 0;
+        }
         mirror.set(statusKey(target.indexer, target.unit), {
           limit: target.limit,
           used,
-          exhausted: used >= target.limit,
+          exhausted: unlimited ? markedExhausted : used >= target.limit,
           resetsAt: window.resetsAt,
           windowStart: window.windowStart,
           unit: target.unit,
@@ -318,12 +338,22 @@ export function createRedisQuotaStore(
         ]);
         const values = Array.isArray(reply) ? reply : [];
         const allowed = Number(values[0]) === 1;
-        const used = Math.max(0, Number(values[1]) || 0);
+        const unlimited = isUnlimitedLimit(window.limit);
+        let used = Math.max(0, Number(values[1]) || 0);
+        if (unlimited && used >= UNLIMITED_LIMIT) {
+          const previous = mirror.get(statusKey(indexer, window.unit));
+          used =
+            previous &&
+            previous.windowStart === window.windowStart &&
+            previous.used < UNLIMITED_LIMIT
+              ? previous.used
+              : 0;
+        }
         markUp();
         mirror.set(statusKey(indexer, window.unit), {
           limit: window.limit,
           used,
-          exhausted: used >= window.limit,
+          exhausted: unlimited ? !allowed : used >= window.limit,
           resetsAt: window.resetsAt,
           windowStart: window.windowStart,
           unit: window.unit,
@@ -348,7 +378,18 @@ export function createRedisQuotaStore(
           String(window.limit),
           String(ttl),
         ]);
-        const used = Math.max(window.limit, Number(reply) || 0);
+        let used: number;
+        if (isUnlimitedLimit(window.limit)) {
+          const previous = mirror.get(statusKey(indexer, window.unit));
+          used =
+            previous &&
+            previous.windowStart === window.windowStart &&
+            previous.used < UNLIMITED_LIMIT
+              ? previous.used
+              : 0;
+        } else {
+          used = Math.max(window.limit, Number(reply) || 0);
+        }
         markUp();
         mirror.set(statusKey(indexer, window.unit), {
           limit: window.limit,

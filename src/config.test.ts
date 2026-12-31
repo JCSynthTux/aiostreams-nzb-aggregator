@@ -1112,3 +1112,153 @@ test("no quotas anywhere leaves runtime config stateless with no redis URL", () 
   expect(config.redisUrl).toBeUndefined();
   expect(config.indexers[0].quotas).toBeUndefined();
 });
+
+test("unlimited quota forms resolve without requiring redisUrl", () => {
+  const unlimited = { limit: null, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+
+  // Omitted quotas and an empty map stay stateless with no quota configuration.
+  for (const quotas of [undefined, {}]) {
+    const config = withFixture(
+      {
+        config: baseConfig({
+          indexers: [
+            {
+              name: "alpha",
+              url: "https://alpha.example",
+              ...(quotas !== undefined ? { quotas } : {}),
+            },
+          ],
+        }),
+        secrets: baseSecrets(),
+      },
+      (env) => loadRuntimeConfig(env),
+    );
+    expect(config.redisUrl).toBeUndefined();
+    expect(config.indexers[0].quotas).toBeUndefined();
+  }
+
+  // Indexer-level shortcut marks both units unlimited.
+  const allUnlimited = withFixture(
+    {
+      config: baseConfig({
+        indexers: [{ name: "alpha", url: "https://alpha.example", quotas: "unlimited" }],
+      }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(allUnlimited.redisUrl).toBeUndefined();
+  expect(allUnlimited.indexers[0].quotas).toEqual({ api: unlimited, nzb: unlimited });
+
+  // Per-unit string plus a finite sibling unit (VIP indexer: capped API, unlimited grabs).
+  const mixed = withFixture(
+    {
+      config: baseConfig({
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            quotas: {
+              api: { limit: 1000, reset: "daily", resetTime: "04:30", timezone: "UTC" },
+              nzb: "unlimited",
+            },
+          },
+        ],
+      }),
+      secrets: baseSecrets({ redisUrl: REDIS_URL }),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(mixed.indexers[0].quotas).toEqual({
+    api: { limit: 1000, reset: "daily", resetTime: "04:30", timezone: "UTC" },
+    nzb: unlimited,
+  });
+});
+
+test("unlimited units inherit quotaDefaults resetTime and timezone for the counter window", () => {
+  const config = withFixture(
+    {
+      config: baseConfig({
+        aggregator: {
+          quotaDefaults: {
+            api: { resetTime: "04:30", timezone: "Africa/Johannesburg" },
+            nzb: { limit: 10, reset: "daily", resetTime: "02:00", timezone: "UTC" },
+          },
+        },
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            quotas: { api: "unlimited", nzb: { limit: 10 } },
+          },
+        ],
+      }),
+      secrets: baseSecrets({ redisUrl: REDIS_URL }),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(config.indexers[0].quotas?.api).toEqual({
+    limit: null,
+    reset: "daily",
+    resetTime: "04:30",
+    timezone: "Africa/Johannesburg",
+  });
+  expect(config.indexers[0].quotas?.nzb).toEqual({
+    limit: 10,
+    reset: "daily",
+    resetTime: "02:00",
+    timezone: "UTC",
+  });
+});
+
+test("limit: unlimited is rejected with a clear message pointing at api: unlimited", () => {
+  for (const quotas of [
+    { api: { limit: "unlimited", reset: "daily", resetTime: "00:00" } },
+    { api: { limit: null, reset: "daily", resetTime: "00:00" } },
+    { api: "unlimited", nzb: { limit: "unlimited", reset: "daily", resetTime: "00:00" } },
+  ]) {
+    withFixture(
+      {
+        config: baseConfig({
+          indexers: [{ name: "alpha", url: "https://alpha.example", quotas }],
+        }),
+        secrets: baseSecrets({ redisUrl: REDIS_URL }),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY, REDIS_URL],
+        );
+        expect(error.message).toContain("limit");
+        expect(error.message).toContain("api: unlimited");
+        expect(error.message).toContain("instead of `limit:");
+      },
+    );
+  }
+});
+
+test("unknown quota forms are rejected with clear messages", () => {
+  const cases: Array<{ quotas: unknown; field: string }> = [
+    { quotas: "forever", field: "quotas" },
+    { quotas: { api: "forever" }, field: "api" },
+    { quotas: { api: 5 }, field: "api" },
+  ];
+  for (const testCase of cases) {
+    withFixture(
+      {
+        config: baseConfig({
+          indexers: [{ name: "alpha", url: "https://alpha.example", quotas: testCase.quotas }],
+        }),
+        secrets: baseSecrets({ redisUrl: REDIS_URL }),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY, REDIS_URL],
+        );
+        expect(error.message).toContain(testCase.field);
+        expect(error.message).toContain("unlimited");
+      },
+    );
+  }
+});

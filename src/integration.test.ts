@@ -1697,3 +1697,104 @@ test("no configured quotas means no quota manager and no quota store metrics", a
     await harness.cleanup();
   }
 });
+
+test("HTTP integration: unlimited quota units count usage with a store and are never skipped", async () => {
+  const nowMs = Date.parse("2026-06-15T10:00:00Z");
+  const quotaStore = createMemoryQuotaStore({ now: () => nowMs });
+  const unlimited = { limit: null, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const harness = createHarness({
+    logLevel: "info",
+    quotas: { alpha: { api: unlimited, nzb: unlimited } },
+    now: () => nowMs,
+    quotaStore,
+  });
+  try {
+    const handler =
+      (origin: string): UpstreamHandler =>
+      () =>
+        new Response(rssFeed([{ title: `${origin}-item`, guid: `${origin}-guid` }], origin), {
+          headers: { "Content-Type": "application/rss+xml" },
+        });
+    harness.alpha.setHandler(handler(harness.alpha.origin));
+    harness.beta.setHandler(handler(harness.beta.origin));
+
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const response = await harness.app.request(searchPath({ t: "search", q: "x", limit: "1" }));
+      expect(response.status).toBe(200);
+    }
+    expect(harness.alpha.requests).toHaveLength(4);
+
+    const metricsBody = await (await harness.app.request("/metrics")).text();
+    expect(metricsBody).toContain(
+      'aggregator_indexer_quota_limit{indexer="alpha",unit="api"} +Inf',
+    );
+    expect(metricsBody).toContain('aggregator_indexer_quota_used{indexer="alpha",unit="api"} 4');
+    expect(metricsBody).toContain(
+      'aggregator_indexer_quota_exhausted{indexer="alpha",unit="api"} 0',
+    );
+    expect(metricsBody).toContain(
+      'aggregator_indexer_quota_limit{indexer="alpha",unit="nzb"} +Inf',
+    );
+    expect(metricsBody).toContain('aggregator_indexer_quota_used{indexer="alpha",unit="nzb"} 0');
+    expect(metricsBody).toContain("aggregator_quota_store_up 1");
+
+    const logLines = harness
+      .logs()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const lastSearch = logLines
+      .filter((entry) => entry.msg === "request" && String(entry.path).startsWith("/api?t=search"))
+      .at(-1);
+    const indexers = lastSearch?.indexers as Record<string, Record<string, unknown>>;
+    expect(indexers.alpha).toMatchObject({ status: "success", items: 1, pages: 1 });
+    expect(indexers.alpha?.quota).toBeUndefined();
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("HTTP integration: unlimited-only config without redisUrl stays stateless, exports +Inf and no used series", async () => {
+  const nowMs = Date.parse("2026-06-15T10:00:00Z");
+  const unlimited = { limit: null, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const harness = createHarness({
+    quotas: { alpha: { api: unlimited, nzb: unlimited } },
+    now: () => nowMs,
+  });
+  try {
+    const handler =
+      (origin: string): UpstreamHandler =>
+      () =>
+        new Response(rssFeed([{ title: `${origin}-item`, guid: `${origin}-guid` }], origin), {
+          headers: { "Content-Type": "application/rss+xml" },
+        });
+    harness.alpha.setHandler(handler(harness.alpha.origin));
+    harness.beta.setHandler(handler(harness.beta.origin));
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const response = await harness.app.request(searchPath({ t: "search", q: "x", limit: "1" }));
+      expect(response.status).toBe(200);
+    }
+    expect(harness.alpha.requests).toHaveLength(3);
+    expect(harness.deps.quotas).toBeUndefined();
+
+    const metricsBody = await (await harness.app.request("/metrics")).text();
+    expect(metricsBody).toContain(
+      'aggregator_indexer_quota_limit{indexer="alpha",unit="api"} +Inf',
+    );
+    expect(metricsBody).toContain(
+      'aggregator_indexer_quota_limit{indexer="alpha",unit="nzb"} +Inf',
+    );
+    expect(metricsBody).toContain(
+      'aggregator_indexer_quota_exhausted{indexer="alpha",unit="api"} 0',
+    );
+    expect(metricsBody).toContain(
+      `aggregator_indexer_quota_resets_at_seconds{indexer="alpha",unit="api"} ${Math.floor(Date.parse("2026-06-16T00:00:00Z") / 1000)}`,
+    );
+    expect(metricsBody).not.toContain('aggregator_indexer_quota_used{indexer="alpha"');
+    expect(metricsBody).not.toContain("aggregator_quota_store_up");
+    expect(metricsBody).not.toContain("aggregator_quota_store_errors_total");
+  } finally {
+    await harness.cleanup();
+  }
+});

@@ -2,12 +2,29 @@ import type { ResolvedQuota } from "./config";
 import type { Logger } from "./logger";
 import type { AggregatorMetrics } from "./metrics";
 import type { QuotaStatus, QuotaStore } from "./quota-store";
-import { dailyWindow, type QuotaUnit } from "./quota-window";
+import { dailyWindow, type QuotaUnit, UNLIMITED_LIMIT } from "./quota-window";
 
 export interface QuotaTarget {
   indexer: string;
   unit: QuotaUnit;
   quota: ResolvedQuota;
+}
+
+export type QuotaLimitLabel = number | "unlimited";
+
+/** Convert a numeric quota limit to its log/outcome representation (`+Inf` → "unlimited"). */
+export function quotaLimitLabel(limit: number): QuotaLimitLabel {
+  return Number.isFinite(limit) ? limit : "unlimited";
+}
+
+/** Metric-facing limit: `+Inf` for unlimited units. */
+export function quotaMetricLimit(quota: ResolvedQuota): number {
+  return quota.limit ?? Number.POSITIVE_INFINITY;
+}
+
+/** Wire-facing limit passed to the quota store/Lua scripts: sentinel for unlimited units. */
+export function quotaWireLimit(quota: ResolvedQuota): number {
+  return quota.limit ?? UNLIMITED_LIMIT;
 }
 
 export interface QuotaDecision {
@@ -71,7 +88,9 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
     const key = targetKey(target.indexer, target.unit);
     const previous = states.get(key);
     const wasExhausted = previous?.exhausted ?? false;
-    metrics.indexerQuotaLimit.set(target.indexer, target.unit, target.quota.limit);
+    const unlimited = target.quota.limit === null;
+    const metricLimit = quotaMetricLimit(target.quota);
+    metrics.indexerQuotaLimit.set(target.indexer, target.unit, metricLimit);
     metrics.indexerQuotaUsed.set(target.indexer, target.unit, status.used);
     metrics.indexerQuotaExhausted.set(target.indexer, target.unit, status.exhausted ? 1 : 0);
     metrics.indexerQuotaResetsAtSeconds.set(target.indexer, target.unit, status.resetsAt);
@@ -81,7 +100,8 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
         indexer: target.indexer,
         unit: target.unit,
         used: status.used,
-        limit: target.quota.limit,
+        limit: quotaLimitLabel(metricLimit),
+        ...(unlimited ? { configured: "unlimited" } : {}),
         resetsAt: status.resetsAt,
       });
     } else if (wasExhausted && !status.exhausted) {
@@ -89,7 +109,8 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
         indexer: target.indexer,
         unit: target.unit,
         used: status.used,
-        limit: target.quota.limit,
+        limit: quotaLimitLabel(metricLimit),
+        ...(unlimited ? { configured: "unlimited" } : {}),
         resetsAt: status.resetsAt,
       });
     }
@@ -98,10 +119,12 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
 
   const defaultStatus = (target: QuotaTarget, used = 0): QuotaStatus => {
     const window = windowFor(target);
+    const unlimited = target.quota.limit === null;
+    const limit = quotaMetricLimit(target.quota);
     return {
-      limit: target.quota.limit,
+      limit,
       used,
-      exhausted: used >= target.quota.limit,
+      exhausted: unlimited ? false : used >= limit,
       resetsAt: window.resetsAt,
       windowStart: window.windowStart,
       unit: target.unit,
@@ -110,6 +133,8 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
 
   const normaliseStatus = (target: QuotaTarget, raw: QuotaStatus | undefined): QuotaStatus => {
     const window = windowFor(target);
+    const unlimited = target.quota.limit === null;
+    const limit = quotaMetricLimit(target.quota);
     if (
       !raw ||
       raw.windowStart !== window.windowStart ||
@@ -120,9 +145,9 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
     }
     const used = Math.max(0, raw.used);
     return {
-      limit: target.quota.limit,
+      limit,
       used,
-      exhausted: used >= target.quota.limit,
+      exhausted: unlimited ? raw.exhausted : used >= limit,
       resetsAt: window.resetsAt,
       windowStart: window.windowStart,
       unit: target.unit,
@@ -158,9 +183,11 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
         return null;
       }
       const window = windowFor(target);
+      const unlimited = target.quota.limit === null;
+      const limit = quotaMetricLimit(target.quota);
       const result = await store.reserve(indexer, {
         unit,
-        limit: target.quota.limit,
+        limit: quotaWireLimit(target.quota),
         windowStart: window.windowStart,
         resetsAt: window.resetsAt,
       });
@@ -173,7 +200,7 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
           unit,
           allowed: true,
           used,
-          limit: target.quota.limit,
+          limit,
           windowStart: window.windowStart,
           resetsAt: window.resetsAt,
           timezone: target.quota.timezone,
@@ -182,9 +209,9 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
       }
       const used = Math.max(0, result.used);
       const status: QuotaStatus = {
-        limit: target.quota.limit,
+        limit,
         used,
-        exhausted: used >= target.quota.limit,
+        exhausted: unlimited ? !result.ok : used >= limit,
         resetsAt: window.resetsAt,
         windowStart: window.windowStart,
         unit,
@@ -194,7 +221,7 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
         unit,
         allowed: result.ok,
         used,
-        limit: target.quota.limit,
+        limit,
         windowStart: window.windowStart,
         resetsAt: window.resetsAt,
         timezone: target.quota.timezone,
@@ -207,9 +234,19 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
         return null;
       }
       const window = windowFor(target);
+      const unlimited = target.quota.limit === null;
+      const limit = quotaMetricLimit(target.quota);
+      if (unlimited) {
+        logger.warn("upstream reported quota limit for unlimited unit", {
+          indexer,
+          unit,
+          configured: "unlimited",
+          hint: "configure a numeric limit for this unit to track or enforce it locally",
+        });
+      }
       await store.markExhausted(indexer, {
         unit,
-        limit: target.quota.limit,
+        limit: quotaWireLimit(target.quota),
         windowStart: window.windowStart,
         resetsAt: window.resetsAt,
       });
@@ -219,8 +256,8 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
         status = normaliseStatus(target, raw);
       } else {
         status = {
-          limit: target.quota.limit,
-          used: target.quota.limit,
+          limit,
+          used: unlimited ? 0 : limit,
           exhausted: true,
           resetsAt: window.resetsAt,
           windowStart: window.windowStart,
@@ -232,7 +269,7 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
         unit,
         allowed: false,
         used: status.used,
-        limit: target.quota.limit,
+        limit,
         windowStart: window.windowStart,
         resetsAt: window.resetsAt,
         timezone: target.quota.timezone,
@@ -250,7 +287,7 @@ export function createQuotaManager(deps: QuotaManagerDeps): QuotaManager {
         unit,
         allowed: !status.exhausted,
         used: status.used,
-        limit: target.quota.limit,
+        limit: quotaMetricLimit(target.quota),
         windowStart: status.windowStart,
         resetsAt: status.resetsAt,
         timezone: target.quota.timezone,

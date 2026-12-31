@@ -3,7 +3,7 @@ import type { ResolvedIndexer, RuntimeConfig } from "./config";
 import { type Logger, sanitizeUpstreamDetail } from "./logger";
 import type { AggregatorMetrics, UpstreamErrorReason } from "./metrics";
 import { errorXml, isQuotaExhaustedNewznabError, parseNewznabErrorXml } from "./newznab";
-import type { QuotaDecision, QuotaManager } from "./quota";
+import { type QuotaDecision, type QuotaManager, quotaLimitLabel } from "./quota";
 import { formatInTimezone, type QuotaUnit } from "./quota-window";
 import {
   followRedirectsSafe,
@@ -451,7 +451,7 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
           indexer: indexer.name,
           unit: reservation.unit,
           used: reservation.used,
-          limit: reservation.limit,
+          limit: quotaLimitLabel(reservation.limit),
           resetsAt: reservation.resetsAt,
         });
         return {
@@ -502,12 +502,15 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
             elapsedMs: Math.max(0, Date.now() - startedAt),
             upstreamCode: code,
             upstreamDescription: sanitizeUpstreamDetail(description, [indexer.apiKey]),
+            ...(decision !== null && !Number.isFinite(decision.limit)
+              ? { configured: "unlimited" }
+              : {}),
             ...(decision !== null
               ? {
                   quota: {
                     unit: decision.unit,
                     used: decision.used,
-                    limit: decision.limit,
+                    limit: quotaLimitLabel(decision.limit),
                   },
                 }
               : {}),
@@ -573,12 +576,15 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
           elapsedMs: error.durationMs ?? Math.max(0, Date.now() - startedAt),
           upstreamCode: "429",
           upstreamDescription: "HTTP 429 Too Many Requests",
+          ...(decision !== null && !Number.isFinite(decision.limit)
+            ? { configured: "unlimited" }
+            : {}),
           ...(decision !== null
             ? {
                 quota: {
                   unit: decision.unit,
                   used: decision.used,
-                  limit: decision.limit,
+                  limit: quotaLimitLabel(decision.limit),
                 },
               }
             : {}),

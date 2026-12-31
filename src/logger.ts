@@ -216,7 +216,8 @@ export function createLogger(level: LogLevel, stream: WritableSink = process.std
 export interface IndexerOutcomeQuotaLog {
   unit: "api" | "nzb";
   used: number;
-  limit: number;
+  /** Numeric cap, or "unlimited" for an unlimited unit reported limited in-band. */
+  limit: number | "unlimited";
 }
 
 export interface IndexerOutcomeLog {

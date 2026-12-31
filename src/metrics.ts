@@ -70,6 +70,15 @@ function formatNumber(value: number): string {
   if (Object.is(value, -0)) {
     return "0";
   }
+  if (value === Number.POSITIVE_INFINITY) {
+    return "+Inf";
+  }
+  if (value === Number.NEGATIVE_INFINITY) {
+    return "-Inf";
+  }
+  if (Number.isNaN(value)) {
+    return "NaN";
+  }
   return String(value);
 }
 
@@ -413,6 +422,12 @@ export interface AggregatorMetrics {
 export interface AggregatorMetricsQuotaTarget {
   indexer: string;
   unit: QuotaUnit;
+  /**
+   * Whether quota usage is counted (a quota store exists). Unlimited targets
+   * without a store expose limit/exhausted/resets_at but no `used` series.
+   * Default: true.
+   */
+  counted?: boolean;
 }
 
 export interface AggregatorMetricsOptions {
@@ -478,7 +493,7 @@ export function createAggregatorMetrics(
   );
   const indexerQuotaLimit = registry.gauge(
     "aggregator_indexer_quota_limit",
-    "Configured per-window quota limit by indexer and unit.",
+    "Configured per-window quota limit by indexer and unit (+Inf when unlimited).",
     ["indexer", "unit"],
   );
   const indexerQuotaUsed = registry.gauge(
@@ -536,7 +551,9 @@ export function createAggregatorMetrics(
   for (const target of options.quotas ?? []) {
     assertQuotaUnit(target.unit);
     indexerQuotaLimit.preregister([target.indexer, target.unit]);
-    indexerQuotaUsed.preregister([target.indexer, target.unit]);
+    if (target.counted !== false) {
+      indexerQuotaUsed.preregister([target.indexer, target.unit]);
+    }
     indexerQuotaExhausted.preregister([target.indexer, target.unit]);
     indexerQuotaResetsAtSeconds.preregister([target.indexer, target.unit]);
   }

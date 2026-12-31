@@ -26,7 +26,8 @@ export class ConfigError extends Error {
 export type CatMode = "passthrough" | "strip";
 
 export interface ResolvedQuota {
-  limit: number;
+  /** Daily cap; `null` means unlimited (never enforced, usage counted when a store exists). */
+  limit: number | null;
   reset: "daily";
   resetTime: string;
   timezone: string;
@@ -240,7 +241,15 @@ const catMapSchema = z.record(z.string(), z.string()).superRefine((value, ctx) =
   }
 });
 
-const quotaLimitSchema = z.number().int().min(1, "must be an integer >= 1");
+const quotaLimitSchema = z
+  .number({
+    error: (issue) =>
+      issue.input === "unlimited"
+        ? 'must be an integer >= 1; write `api: unlimited` or `nzb: unlimited` instead of `limit: "unlimited"`'
+        : "must be an integer >= 1",
+  })
+  .int()
+  .min(1, "must be an integer >= 1");
 
 const quotaResetTimeSchema = z
   .string()
@@ -262,6 +271,28 @@ const PartialQuotasSchema = z.object({
   nzb: PartialQuotaSchema.optional(),
 });
 
+const UnlimitedQuotaSchema = z.literal("unlimited", {
+  error: 'must be "unlimited" or a quota mapping',
+});
+
+const QuotaUnitInputSchema = z.union([UnlimitedQuotaSchema, PartialQuotaSchema], {
+  error: 'quota unit must be "unlimited" or a mapping with limit, reset, resetTime, and timezone',
+});
+
+const IndexerQuotasInputSchema = z.union(
+  [
+    UnlimitedQuotaSchema,
+    z.object({
+      api: QuotaUnitInputSchema.optional(),
+      nzb: QuotaUnitInputSchema.optional(),
+    }),
+  ],
+  {
+    error:
+      'quotas must be "unlimited" or a mapping with optional api and nzb units (write `api: unlimited` or `nzb: unlimited`)',
+  },
+);
+
 const IndexerSchema = z.object({
   name: nonBlankString,
   url: indexerUrlSchema,
@@ -275,7 +306,7 @@ const IndexerSchema = z.object({
   catMap: catMapSchema.optional(),
   grabHosts: z.array(grabHostSchema).default([]),
   maxUpstreamLimit: z.number().int().positive().optional(),
-  quotas: PartialQuotasSchema.optional(),
+  quotas: IndexerQuotasInputSchema.optional(),
 });
 
 const ServerSchema = z.object({
@@ -344,11 +375,42 @@ function isValidRedisUrl(value: string): boolean {
   }
 }
 
+interface FlattenedZodIssue {
+  path: PropertyKey[];
+  message: string;
+}
+
+function flattenZodIssues(
+  issues: readonly z.ZodIssue[],
+  prefix: PropertyKey[] = [],
+): FlattenedZodIssue[] {
+  const flattened: FlattenedZodIssue[] = [];
+  for (const issue of issues) {
+    const path = [...prefix, ...issue.path];
+    if (issue.code === "invalid_union") {
+      const nested = issue.errors.flatMap((branch) =>
+        flattenZodIssues(branch as readonly z.ZodIssue[], path),
+      );
+      const moreSpecific = nested.filter((entry) => entry.path.length > path.length);
+      if (moreSpecific.length > 0) {
+        flattened.push(...moreSpecific);
+      } else {
+        flattened.push({ path, message: issue.message });
+      }
+      continue;
+    }
+    flattened.push({ path, message: issue.message });
+  }
+  return flattened;
+}
+
 function formatZodError(label: string, error: z.ZodError): ConfigError {
-  const details = error.issues.slice(0, 8).map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)";
-    return `${path}: ${issue.message}`;
-  });
+  const details = flattenZodIssues(error.issues)
+    .slice(0, 8)
+    .map((issue) => {
+      const path = issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)";
+      return `${path}: ${issue.message}`;
+    });
   return new ConfigError(`Invalid ${label}: ${details.join("; ")}`);
 }
 
@@ -367,10 +429,43 @@ function readYamlFile(filePath: string, label: string): unknown {
   }
 }
 
+function rejectUnsupportedQuotaLimitForms(raw: unknown): void {
+  const inspectUnit = (unit: unknown, path: string): void => {
+    if (!isRecord(unit)) {
+      return;
+    }
+    if (unit.limit === "unlimited" || unit.limit === null) {
+      throw new ConfigError(
+        `Invalid configuration: ${path} must be an integer >= 1; write \`api: unlimited\` or \`nzb: unlimited\` instead of \`limit: ${JSON.stringify(unit.limit)}\``,
+      );
+    }
+  };
+  if (!isRecord(raw)) {
+    return;
+  }
+  const aggregator = raw.aggregator;
+  if (isRecord(aggregator) && isRecord(aggregator.quotaDefaults)) {
+    inspectUnit(aggregator.quotaDefaults.api, "aggregator.quotaDefaults.api.limit");
+    inspectUnit(aggregator.quotaDefaults.nzb, "aggregator.quotaDefaults.nzb.limit");
+  }
+  if (!Array.isArray(raw.indexers)) {
+    return;
+  }
+  raw.indexers.forEach((indexer, index) => {
+    if (!isRecord(indexer) || !isRecord(indexer.quotas)) {
+      return;
+    }
+    inspectUnit(indexer.quotas.api, `indexers.${index}.quotas.api.limit`);
+    inspectUnit(indexer.quotas.nzb, `indexers.${index}.quotas.nzb.limit`);
+  });
+}
+
 function loadConfigDocument(raw: unknown): z.infer<typeof ConfigSchema> {
   if (!isRecord(raw)) {
     throw new ConfigError("Invalid configuration: root document must be a mapping");
   }
+
+  rejectUnsupportedQuotaLimitForms(raw);
 
   const normalized = {
     server: raw.server === undefined ? {} : raw.server,
@@ -446,13 +541,27 @@ function normalizePublicBaseUrl(value: string): string {
 
 type PartialQuota = z.infer<typeof PartialQuotaSchema>;
 type PartialQuotas = z.infer<typeof PartialQuotasSchema>;
+type QuotaUnitInput = z.infer<typeof QuotaUnitInputSchema>;
+type IndexerQuotasInput = z.infer<typeof IndexerQuotasInputSchema>;
+
+function unlimitedQuota(defaults: PartialQuota | undefined): ResolvedQuota {
+  return {
+    limit: null,
+    reset: "daily",
+    resetTime: defaults?.resetTime ?? "00:00",
+    timezone: defaults?.timezone ?? "UTC",
+  };
+}
 
 function resolveQuotaUnit(
-  configured: PartialQuota,
+  configured: QuotaUnitInput,
   defaults: PartialQuota | undefined,
   index: number,
   unit: QuotaUnit,
 ): ResolvedQuota {
+  if (configured === "unlimited") {
+    return unlimitedQuota(defaults);
+  }
   const limit = configured.limit ?? defaults?.limit;
   const reset = configured.reset ?? defaults?.reset;
   const resetTime = configured.resetTime ?? defaults?.resetTime;
@@ -476,12 +585,18 @@ function resolveQuotaUnit(
 }
 
 function resolveQuotas(
-  configured: PartialQuotas | undefined,
+  configured: IndexerQuotasInput | undefined,
   defaults: PartialQuotas,
   index: number,
 ): IndexerQuotas | undefined {
   if (configured === undefined) {
     return undefined;
+  }
+  if (configured === "unlimited") {
+    return {
+      api: unlimitedQuota(defaults.api),
+      nzb: unlimitedQuota(defaults.nzb),
+    };
   }
   const quotas: IndexerQuotas = {};
   if (configured.api !== undefined) {
@@ -573,12 +688,16 @@ export function loadRuntimeConfig(
     return resolveIndexer(configured, config.aggregator, apiKey, quotas);
   });
 
-  const enabledQuotasConfigured = indexers.some(
-    (indexer) => indexer.enabled && indexer.quotas !== undefined,
+  const finiteQuotasConfigured = indexers.some(
+    (indexer) =>
+      indexer.enabled &&
+      indexer.quotas !== undefined &&
+      ((indexer.quotas.api !== undefined && indexer.quotas.api.limit !== null) ||
+        (indexer.quotas.nzb !== undefined && indexer.quotas.nzb.limit !== null)),
   );
-  if (enabledQuotasConfigured && secrets.redisUrl === undefined) {
+  if (finiteQuotasConfigured && secrets.redisUrl === undefined) {
     throw new ConfigError(
-      "Invalid secrets: redisUrl is required when enabled indexers configure quotas",
+      "Invalid secrets: redisUrl is required when enabled indexers configure finite quotas",
     );
   }
 

@@ -11,7 +11,7 @@ import {
   type ParsedUpstreamRss,
   parseUpstreamRssWithMeta,
 } from "./newznab";
-import type { QuotaManager } from "./quota";
+import { type QuotaManager, quotaLimitLabel } from "./quota";
 import type { QuotaUnit } from "./quota-window";
 import { RedirectError, type UpstreamClient, UpstreamError } from "./upstream-client";
 
@@ -46,7 +46,7 @@ export type IndexerOutcomeReason = UpstreamErrorReason | "quota_api";
 export interface IndexerOutcomeQuota {
   unit: QuotaUnit;
   used: number;
-  limit: number;
+  limit: number | "unlimited";
 }
 
 export interface IndexerOutcome {
@@ -654,7 +654,11 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
           }
           const quota =
             decision !== null
-              ? { unit: decision.unit, used: decision.used, limit: decision.limit }
+              ? {
+                  unit: decision.unit,
+                  used: decision.used,
+                  limit: quotaLimitLabel(decision.limit),
+                }
               : undefined;
           logger.warn("upstream quota exhausted", {
             indexer: indexer.name,
@@ -662,6 +666,9 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             ...responseFields(),
             upstreamCode: code,
             upstreamDescription: safeDescription,
+            ...(decision !== null && !Number.isFinite(decision.limit)
+              ? { configured: "unlimited" }
+              : {}),
             ...(quota !== undefined ? { quota } : {}),
           });
           return failure("quota_exhausted", quota);
@@ -689,7 +696,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             return failure("quota_api", {
               unit: decision.unit,
               used: decision.used,
-              limit: decision.limit,
+              limit: quotaLimitLabel(decision.limit),
             });
           }
         }

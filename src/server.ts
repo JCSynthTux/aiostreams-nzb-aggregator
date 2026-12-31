@@ -13,8 +13,15 @@ import {
   type MetricsRegistry,
 } from "./metrics";
 import { capsXml, errorXml, rssXml } from "./newznab";
-import { createQuotaManager, type QuotaManager, type QuotaTarget } from "./quota";
+import {
+  createQuotaManager,
+  type QuotaManager,
+  type QuotaTarget,
+  quotaMetricLimit,
+  quotaWireLimit,
+} from "./quota";
 import { createRedisQuotaStore, type QuotaStore } from "./quota-store";
+import { dailyWindow } from "./quota-window";
 import {
   createSearchService,
   type IndexerOutcome,
@@ -85,13 +92,19 @@ export function createRuntimeDeps(
       }
     }
   }
+  const quotaStoreConfigured =
+    quotaTargets.length > 0 && (options.quotaStore !== undefined || config.redisUrl !== undefined);
   const metrics = createAggregatorMetrics(registry, {
     indexers: config.indexers.map((indexer) => indexer.name),
-    quotas: quotaTargets.map((target) => ({ indexer: target.indexer, unit: target.unit })),
-    quotaStore: quotaTargets.length > 0,
+    quotas: quotaTargets.map((target) => ({
+      indexer: target.indexer,
+      unit: target.unit,
+      counted: quotaStoreConfigured,
+    })),
+    quotaStore: quotaStoreConfigured,
   });
   let quotas: QuotaManager | undefined;
-  if (quotaTargets.length > 0) {
+  if (quotaTargets.length > 0 && quotaStoreConfigured) {
     const store =
       options.quotaStore ??
       (config.redisUrl !== undefined
@@ -102,7 +115,7 @@ export function createRuntimeDeps(
             targets: quotaTargets.map((target) => ({
               indexer: target.indexer,
               unit: target.unit,
-              limit: target.quota.limit,
+              limit: quotaWireLimit(target.quota),
               resetTime: target.quota.resetTime,
               timezone: target.quota.timezone,
             })),
@@ -120,6 +133,16 @@ export function createRuntimeDeps(
       });
       metrics.quotaStoreUp.set(store.up ? 1 : 0);
       quotas.start();
+    }
+  } else if (quotaTargets.length > 0) {
+    // Unlimited-only configuration without Redis: stay stateless, export
+    // limit=+Inf with no `used` series, and seed exhausted/resets_at.
+    const nowSeconds = Math.floor((options.now ?? Date.now)() / 1000);
+    for (const target of quotaTargets) {
+      const window = dailyWindow(nowSeconds, target.quota.resetTime, target.quota.timezone);
+      metrics.indexerQuotaLimit.set(target.indexer, target.unit, quotaMetricLimit(target.quota));
+      metrics.indexerQuotaExhausted.set(target.indexer, target.unit, 0);
+      metrics.indexerQuotaResetsAtSeconds.set(target.indexer, target.unit, window.resetsAt);
     }
   }
   const upstream = createUpstreamClient({ metrics, logger });

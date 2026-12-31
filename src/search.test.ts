@@ -2947,3 +2947,142 @@ test("quota store failure fails open and search still reaches the upstream index
     server.server.stop(true);
   }
 });
+
+test("search enforces a capped api quota while unlimited indexers and units are never skipped", async () => {
+  const now = Date.parse("2026-06-15T10:00:00Z");
+  const server = startServer(
+    () =>
+      new Response(rssFeed([{ title: "A" }], "http://upstream.example"), {
+        headers: { "Content-Type": "application/rss+xml" },
+      }),
+  );
+  const cappedApi = { limit: 2, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const unlimitedNzb = {
+    limit: null,
+    reset: "daily" as const,
+    resetTime: "00:00",
+    timezone: "UTC",
+  };
+  const unlimitedApi = {
+    limit: null,
+    reset: "daily" as const,
+    resetTime: "00:00",
+    timezone: "UTC",
+  };
+  const capped = makeIndexer(server.origin, {
+    name: "capped",
+    grabHosts: ["upstream.example"],
+    quotas: { api: cappedApi, nzb: unlimitedNzb },
+  });
+  const free = makeIndexer(server.origin, {
+    name: "free",
+    grabHosts: ["upstream.example"],
+    quotas: { api: unlimitedApi, nzb: unlimitedNzb },
+  });
+  const config = makeConfig([capped, free]);
+  const harness = createQuotaSearchHarness(
+    config,
+    [
+      { indexer: "capped", unit: "api", quota: cappedApi },
+      { indexer: "capped", unit: "nzb", quota: unlimitedNzb },
+      { indexer: "free", unit: "api", quota: unlimitedApi },
+      { indexer: "free", unit: "nzb", quota: unlimitedNzb },
+    ],
+    { now: () => now },
+  );
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+      expect(result.outcomes.map((outcome) => [outcome.indexer, outcome.status])).toEqual([
+        ["capped", "success"],
+        ["free", "success"],
+      ]);
+    }
+    const third = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(third.outcomes).toEqual([
+      {
+        indexer: "capped",
+        status: "skipped",
+        items: 0,
+        reason: "quota_api",
+        fetchedPages: 0,
+        quota: { unit: "api", used: 2, limit: 2 },
+      },
+      {
+        indexer: "free",
+        status: "success",
+        items: 1,
+        fetchedPages: 1,
+      },
+    ]);
+    expect(server.requests).toHaveLength(5);
+    expect(harness.registry.get("aggregator_indexer_quota_limit", ["capped", "api"])).toBe(2);
+    expect(harness.registry.get("aggregator_indexer_quota_limit", ["capped", "nzb"])).toBe(
+      Number.POSITIVE_INFINITY,
+    );
+    expect(harness.registry.get("aggregator_indexer_quota_limit", ["free", "api"])).toBe(
+      Number.POSITIVE_INFINITY,
+    );
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["free", "api"])).toBe(3);
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["capped", "api"])).toBe(2);
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["capped", "nzb"])).toBe(0);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["free", "api"])).toBe(0);
+    expect(harness.registry.render()).toContain(
+      'aggregator_indexer_quota_limit{indexer="free",unit="api"} +Inf',
+    );
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("in-band limit error on an unlimited unit is honoured for the window with configured unlimited warning", async () => {
+  const now = Date.parse("2026-06-15T10:00:00Z");
+  const server = startServer(
+    () =>
+      new Response(
+        '<?xml version="1.0" encoding="UTF-8"?><error code="500" description="Request limit reached for today"/>',
+        { status: 200, headers: { "Content-Type": "application/xml" } },
+      ),
+  );
+  const unlimited = { limit: null, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const indexer = makeIndexer(server.origin, { quotas: { api: unlimited } });
+  const config = makeConfig([indexer]);
+  const harness = createQuotaSearchHarness(
+    config,
+    [{ indexer: "alpha", unit: "api", quota: unlimited }],
+    { now: () => now },
+  );
+  try {
+    const first = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(first.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "error",
+        items: 0,
+        reason: "quota_exhausted",
+        fetchedPages: 0,
+        quota: { unit: "api", used: 1, limit: "unlimited" },
+      },
+    ]);
+    expect(harness.registry.get("aggregator_indexer_quota_limit", ["alpha", "api"])).toBe(
+      Number.POSITIVE_INFINITY,
+    );
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["alpha", "api"])).toBe(1);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "api"])).toBe(1);
+    const logs = harness.rawLogs();
+    expect(logs).toContain("upstream reported quota limit for unlimited unit");
+    expect(logs).toContain("upstream quota exhausted");
+    expect(logs).toContain('"configured":"unlimited"');
+    expect(logs).toContain("indexer quota exhausted");
+
+    const next = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(next.outcomes[0]).toMatchObject({
+      status: "skipped",
+      reason: "quota_api",
+      quota: { unit: "api", used: 1, limit: "unlimited" },
+    });
+    expect(server.requests).toHaveLength(1);
+  } finally {
+    server.server.stop(true);
+  }
+});
