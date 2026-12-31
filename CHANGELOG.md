@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.12.0] - 2026-12-31
+
+### Added
+
+- **search:** recognise non-adjacent dual-language markers and add opt-in title normalisation ([60cadc9](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/60cadc90f17be3751bb10bd8516ef03ee1b9210c))
+
 ## [0.11.1] - 2026-12-31
 
 ### Fixed
