@@ -38,6 +38,7 @@ test("config.example.yaml and secrets.example.yaml load through the config loade
   expect(config.aggregator.proxyUrl).toBeUndefined();
   expect(config.aggregator.dedupAcrossIndexers).toBe(false);
   expect(config.aggregator.languageInference).toEqual({ enabled: false, minConfidence: "high" });
+  expect(config.aggregator.titleNormalisation).toEqual({ enabled: false });
   expect(config.logLevel).toBe("info");
   expect(config.logTitles).toBe(false);
 

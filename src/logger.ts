@@ -261,6 +261,8 @@ export interface RequestLogContext {
   indexer?: string;
   indexers?: Record<string, IndexerOutcomeLog>;
   languages?: LanguageInferenceLogSummary;
+  /** Number of returned items whose title was rewritten by title normalisation. */
+  titleRewrites?: number;
 }
 
 export interface RequestLogInput {

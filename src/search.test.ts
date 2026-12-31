@@ -137,6 +137,7 @@ function makeConfig(
       defaultCats: DEFAULT_CATS,
       dedupAcrossIndexers: false,
       languageInference: { enabled: false, minConfidence: "high" },
+      titleNormalisation: { enabled: false },
       ...aggregatorOverrides,
     },
     indexers,
@@ -3082,6 +3083,71 @@ test("in-band limit error on an unlimited unit is honoured for the window with c
       quota: { unit: "api", used: 1, limit: "unlimited" },
     });
     expect(server.requests).toHaveLength(1);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("search title normalisation: disabled keeps original title; enabled rewrites and keeps inference on original title", async () => {
+  const server = startServer((req) => {
+    const origin = new URL(req.url).origin;
+    return new Response(
+      rssFeed(
+        [
+          {
+            title: "Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+            guid: "g-breaking",
+            enclosureUrl: `${origin}/nzb/breaking`,
+          },
+          {
+            title: "Movie.2024.1080p.WEB-DL.DDP5.1.H.264-GRP",
+            guid: "g-plain",
+            enclosureUrl: `${origin}/nzb/plain`,
+          },
+        ],
+        origin,
+      ),
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin);
+
+    const disabledHarness = createHarness(makeConfig([indexer]));
+    const disabled = await disabledHarness.service.search(
+      { t: "tvsearch", q: "Breaking", kind: "tv" },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    const disabledBreaking =
+      disabled.items.find((item) => item.guid.includes("breaking")) ?? disabled.items[0];
+    expect(disabledBreaking.title).toBe(
+      "Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+    );
+    expect(disabledBreaking.attrs.some((attr) => attr.name.startsWith("aggregatorTitle"))).toBe(
+      false,
+    );
+
+    const enabledHarness = createHarness(
+      makeConfig([indexer], {
+        languageInference: { enabled: true, minConfidence: "high" },
+        titleNormalisation: { enabled: true },
+      }),
+    );
+    const enabled = await enabledHarness.service.search(
+      { t: "tvsearch", q: "Breaking", kind: "tv" },
+      { publicOrigin: "https://nzb.example.com", callerKey: CLIENT_KEY },
+    );
+    const breaking = enabled.items.find((item) => item.guid.includes("breaking"));
+    const plain = enabled.items.find((item) => item.guid.includes("plain"));
+    expect(breaking?.title).toBe(
+      "Breaking.Bad.S01E01.German.EAC3.5.1.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+    );
+    const breakingAttrs = new Map((breaking?.attrs ?? []).map((attr) => [attr.name, attr.value]));
+    expect(breakingAttrs.get("language")).toBe("German,English");
+    expect(breakingAttrs.get("aggregatorLanguageMatched")).toBe("GERMAN|DL(non-adjacent)");
+    expect(breakingAttrs.get("aggregatorTitleNormalised")).toBe("true");
+    expect(breakingAttrs.get("aggregatorTitleRewrites")).toBe("EAC3D→EAC3;+5.1");
+    expect(plain?.title).toBe("Movie.2024.1080p.WEB-DL.DDP5.1.H.264-GRP");
+    expect(plain?.attrs.some((attr) => attr.name.startsWith("aggregatorTitle"))).toBe(false);
   } finally {
     server.server.stop(true);
   }

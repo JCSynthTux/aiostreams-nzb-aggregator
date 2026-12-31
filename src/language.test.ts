@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  DL_LANGUAGES,
   hasEpisodeAnchor,
   type InferredLanguages,
   inferLanguages,
@@ -246,6 +247,60 @@ const CASES: Case[] = [
     "GERMAN",
   ]),
 
+  // ---- Non-adjacent dual-language markers ----
+  abstain("Movie.2024.1080p.WEB-DL"),
+  abstain("Movie.2024.1080p.WEB-DL.DL"),
+  abstain("German.Show.2024.1080p.DL"),
+  abstain("German.Show.2024.1080p.ML"),
+  makeCase(
+    "Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+    "tv",
+    ["German", "English"],
+    [],
+    "high",
+    ["GERMAN", "DL(non-adjacent)"],
+  ),
+  makeCase(
+    "Show.S01E02.German.1080p.DL.2160p.WEB.SDR.HEVC",
+    "tv",
+    ["German", "English"],
+    [],
+    "high",
+    ["GERMAN", "DL(non-adjacent)"],
+  ),
+  makeCase("Movie.2024.French.1080p.WEB-DL.DL", "movie", ["French", "English"], [], "high", [
+    "FRENCH",
+    "DL(non-adjacent)",
+  ]),
+  makeCase("Movie.2024.Italian.1080p.WEB-DL.DL", "movie", ["Italian", "English"], [], "high", [
+    "ITALIAN",
+    "DL(non-adjacent)",
+  ]),
+  makeCase("Movie.2024.Spanish.1080p.DL", "movie", ["Spanish", "English"], [], "high", [
+    "SPANISH",
+    "DL(non-adjacent)",
+  ]),
+  makeCase("Movie.2024.Polish.1080p.DL", "movie", ["Polish", "English"], [], "high", [
+    "POLISH",
+    "DL(non-adjacent)",
+  ]),
+  makeCase("Movie.2024.German.1080p.WEB-DL", "movie", ["German"], [], "high", ["GERMAN"]),
+  makeCase("Movie.2024.German.1080p.ML", "movie", ["German"], [], "high", ["GERMAN"]),
+  makeCase("Movie.2024.Russian.1080p.DL", "movie", ["Russian"], [], "high", ["RUSSIAN"]),
+  makeCase("Movie.2024.English.German.1080p.DL", "movie", ["English", "German"], [], "high", [
+    "ENGLISH",
+    "GERMAN",
+  ]),
+  makeCase("Movie.2024.German.French.1080p.DL", "movie", ["German", "French"], [], "high", [
+    "GERMAN",
+    "FRENCH",
+  ]),
+  makeCase("Movie.2024.German.1080p.BluRay.x264-DL", "movie", ["German"], [], "high", ["GERMAN"]),
+  makeCase("French.1080p.WEB-DL.DL", "movie", ["French", "English"], [], "medium", [
+    "FRENCH",
+    "DL(non-adjacent)",
+  ]),
+
   // ---- Dual Audio with an explicit bracketed language ----
   makeCase("Movie.2024.Hindi.5.1.Dual.Audio", "movie", ["Hindi"], [], "high", ["HINDI"]),
   makeCase("Movie.2024.Dual.Audio.[Hindi.5.1]", "movie", ["Hindi"], [], "high", ["HINDI"]),
@@ -293,4 +348,8 @@ test("MEDIA_KIND_TOKENS exposes movie-only Radarr-style additions", () => {
   const movieTokens = MEDIA_KIND_TOKENS.movie.map((rule) => rule.token);
   expect(movieTokens).toEqual(["EN", "ES", "VO", "tel"]);
   expect(MEDIA_KIND_TOKENS.movie.find((rule) => rule.token === "VO")?.ambiguous).toBe(true);
+});
+
+test("DL_LANGUAGES is the conservative scene dual-language set", () => {
+  expect([...DL_LANGUAGES].sort()).toEqual(["French", "German", "Italian", "Polish", "Spanish"]);
 });

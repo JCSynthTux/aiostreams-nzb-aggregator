@@ -129,6 +129,7 @@ function createHarness(
     logTitles?: boolean;
     dedupAcrossIndexers?: boolean;
     languageInference?: RuntimeConfig["aggregator"]["languageInference"];
+    titleNormalisation?: RuntimeConfig["aggregator"]["titleNormalisation"];
     maxResults?: number;
     maxUpstreamLimit?: number;
     maxUpstreamPages?: number;
@@ -187,6 +188,7 @@ function createHarness(
       defaultCats: DEFAULT_CATS,
       dedupAcrossIndexers: options.dedupAcrossIndexers ?? false,
       languageInference: options.languageInference ?? { enabled: false, minConfidence: "high" },
+      titleNormalisation: options.titleNormalisation ?? { enabled: false },
     },
     indexers: [alphaIndexer, betaIndexer],
     auth: { apiKeys: [CLIENT_KEY] },
@@ -1796,5 +1798,106 @@ test("HTTP integration: unlimited-only config without redisUrl stays stateless, 
     expect(metricsBody).not.toContain("aggregator_quota_store_errors_total");
   } finally {
     await harness.cleanup();
+  }
+});
+
+test("title normalisation integration: disabled preserves titles; enabled rewrites, infers from original title, and logs rewrite count", async () => {
+  const feedItems: FeedItem[] = [
+    {
+      title: "Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+      guid: "title-breaking",
+      size: "2000",
+    },
+    {
+      title: "Movie.2024.1080p.WEB-DL.DDP5.1.H.264-GRP",
+      guid: "title-plain",
+      size: "2001",
+    },
+  ];
+  const handler = (origin: string) => () =>
+    new Response(rssFeed(feedItems, origin), {
+      status: 200,
+      headers: { "Content-Type": "application/xml" },
+    });
+
+  const disabled = createHarness({ logLevel: "info" });
+  try {
+    disabled.alpha.setHandler((_request, url) => {
+      if (url.pathname === "/api") {
+        return handler(disabled.alpha.origin)();
+      }
+      return new Response("not found", { status: 404 });
+    });
+    disabled.beta.setHandler(() => new Response("upstream down", { status: 503 }));
+
+    const response = await disabled.app.request(searchPath({ t: "tvsearch", q: "Breaking" }));
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+    expect(xml).toContain(
+      "<title>Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K</title>",
+    );
+    expect(xml).not.toContain("aggregatorTitle");
+    const searchLog = parseJsonLines(disabled.logs()).find(
+      (line) =>
+        line.msg === "request" && typeof line.path === "string" && line.path.includes("t=tvsearch"),
+    );
+    expect(searchLog?.titleRewrites).toBe(0);
+  } finally {
+    await disabled.cleanup();
+  }
+
+  const enabled = createHarness({
+    logLevel: "info",
+    languageInference: { enabled: true, minConfidence: "high" },
+    titleNormalisation: { enabled: true },
+  });
+  try {
+    enabled.alpha.setHandler((_request, url) => {
+      if (url.pathname === "/api") {
+        return handler(enabled.alpha.origin)();
+      }
+      return new Response("not found", { status: 404 });
+    });
+    enabled.beta.setHandler(() => new Response("upstream down", { status: 503 }));
+
+    const response = await enabled.app.request(searchPath({ t: "tvsearch", q: "Breaking" }));
+    expect(response.status).toBe(200);
+    const xml = await response.text();
+    const parsed = parseRss(xml);
+    expect(parsed.items).toHaveLength(2);
+    const byTitle = new Map(parsed.items.map((item) => [nodeText(item.title), item] as const));
+
+    const rewritten = byTitle.get(
+      "Breaking.Bad.S01E01.German.EAC3.5.1.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+    );
+    expect(rewritten).toBeDefined();
+    const attrs = itemAttrs(rewritten ?? {});
+    expect(attrs).toContainEqual({ name: "language", value: "German,English" });
+    expect(attrs).toContainEqual({ name: "aggregatorLanguageConfidence", value: "high" });
+    expect(attrs).toContainEqual({
+      name: "aggregatorLanguageMatched",
+      value: "GERMAN|DL(non-adjacent)",
+    });
+    expect(attrs).toContainEqual({ name: "aggregatorTitleNormalised", value: "true" });
+    expect(attrs).toContainEqual({
+      name: "aggregatorTitleRewrites",
+      value: "EAC3D→EAC3;+5.1",
+    });
+
+    const plain = byTitle.get("Movie.2024.1080p.WEB-DL.DDP5.1.H.264-GRP");
+    expect(plain).toBeDefined();
+    const plainAttrs = itemAttrs(plain ?? {});
+    expect(plainAttrs.some((attr) => attr.name.startsWith("aggregatorTitle"))).toBe(false);
+
+    const logs = enabled.logs();
+    expect(logs).not.toContain("Breaking.Bad");
+    const searchLog = parseJsonLines(logs).find(
+      (line) =>
+        line.msg === "request" && typeof line.path === "string" && line.path.includes("t=tvsearch"),
+    );
+    expect(searchLog?.titleRewrites).toBe(1);
+    expect(searchLog?.languages).toEqual({ inferred: 1, high: 1, medium: 0, abstained: 1 });
+  } finally {
+    await enabled.cleanup();
   }
 });

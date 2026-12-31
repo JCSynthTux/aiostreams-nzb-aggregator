@@ -69,6 +69,7 @@ function makeConfig(
       defaultCats: "2000,5000",
       dedupAcrossIndexers: false,
       languageInference: { enabled: false, minConfidence: "high" },
+      titleNormalisation: { enabled: false },
     },
     indexers: [indexer],
     auth: { apiKeys: [CLIENT_KEY] },

@@ -1,6 +1,7 @@
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { LanguageInferenceMinConfidence, ResolvedIndexer } from "./config";
 import { inferLanguages, resolveMediaKind, type SearchKind } from "./language";
+import { normaliseTitle } from "./title-normalise";
 import { isTrustedUpstreamUrl } from "./upstream-client";
 
 export const NEWZNAB_NAMESPACE = "http://www.newznab.com/DTD/2010/feeds/attributes/";
@@ -81,10 +82,16 @@ export interface LanguageInferenceMapOptions {
   kind: SearchKind;
 }
 
+export interface TitleNormalisationMapOptions {
+  enabled: boolean;
+  kind: SearchKind;
+}
+
 export interface MapItemOptions {
   indexer: ResolvedIndexer;
   grabUrlBuilder: GrabUrlBuilder;
   languageInference?: LanguageInferenceMapOptions;
+  titleNormalisation?: TitleNormalisationMapOptions;
 }
 
 export interface CapsXmlOptions {
@@ -719,10 +726,24 @@ export function mapItemWithOutcome(parsed: ParsedItem, options: MapItemOptions):
     .filter((attr) => attr.name !== "sourceIndexerName")
     .map((attr) => ({ name: attr.name, value: attr.value }));
   baseAttrs.push({ name: "sourceIndexerName", value: indexer.name });
-  const attrs =
+  // Language inference always reads the ORIGINAL title, never a normalised one.
+  let attrs =
     options.languageInference === undefined
       ? baseAttrs
       : withInferredLanguageAttrs(baseAttrs, parsed.title, options.languageInference);
+  let emittedTitle = parsed.title;
+  if (options.titleNormalisation?.enabled === true) {
+    const normalisationKind = resolveMediaKind(options.titleNormalisation.kind, parsed.title);
+    const normalised = normaliseTitle(parsed.title, normalisationKind);
+    if (normalised.changed) {
+      emittedTitle = normalised.title;
+      attrs = [
+        ...attrs,
+        { name: "aggregatorTitleNormalised", value: "true" },
+        { name: "aggregatorTitleRewrites", value: normalised.rewrites.join(";") },
+      ];
+    }
+  }
 
   const upstreamType = nonEmpty(parsed.enclosure?.type);
   const enclosureType = upstreamType?.toLowerCase().includes("nzb")
@@ -738,7 +759,7 @@ export function mapItemWithOutcome(parsed: ParsedItem, options: MapItemOptions):
 
   return {
     item: {
-      title: parsed.title,
+      title: emittedTitle,
       guid,
       comments: parsed.comments,
       pubDate: parsed.pubDate,

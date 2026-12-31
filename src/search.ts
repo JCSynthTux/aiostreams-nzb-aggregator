@@ -795,6 +795,10 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
                 minConfidence: config.aggregator.languageInference.minConfidence,
                 kind: params.kind ?? "auto",
               },
+              titleNormalisation: {
+                enabled: config.aggregator.titleNormalisation.enabled,
+                kind: params.kind ?? "auto",
+              },
             });
             if (outcome.item === null) {
               if (outcome.dropReason === "host") {

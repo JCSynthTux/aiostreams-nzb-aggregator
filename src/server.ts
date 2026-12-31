@@ -311,6 +311,20 @@ function summarizeLanguageInference(
   return { inferred, high, medium, abstained: items.length - inferred };
 }
 
+function countTitleRewrites(
+  items: ReadonlyArray<{ attrs: ReadonlyArray<{ name: string; value: string }> }>,
+): number {
+  let count = 0;
+  for (const item of items) {
+    if (
+      item.attrs.some((attr) => attr.name === "aggregatorTitleNormalised" && attr.value === "true")
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function extractSearchParams(url: URL): SearchParams {
   const params: SearchParams = {};
   for (const key of [
@@ -412,6 +426,7 @@ export function createApp(deps: AppDeps): App {
         logContext.total = result.total;
         logContext.indexers = summarizeOutcomes(result.outcomes);
         logContext.languages = summarizeLanguageInference(result.items);
+        logContext.titleRewrites = countTitleRewrites(result.items);
         const body = rssXml({
           title: config.server.name,
           link: publicOrigin,

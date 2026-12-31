@@ -45,6 +45,10 @@ export interface LanguageInferenceConfig {
   minConfidence: LanguageInferenceMinConfidence;
 }
 
+export interface TitleNormalisationConfig {
+  enabled: boolean;
+}
+
 export interface ResolvedIndexer {
   name: string;
   /** Origin of the configured upstream base URL, without a trailing slash. */
@@ -84,6 +88,7 @@ export interface RuntimeConfig {
     defaultCats: string;
     dedupAcrossIndexers: boolean;
     languageInference: LanguageInferenceConfig;
+    titleNormalisation: TitleNormalisationConfig;
   };
   indexers: ResolvedIndexer[];
   auth: {
@@ -322,6 +327,10 @@ const LanguageInferenceSchema = z.object({
     .default("high"),
 });
 
+const TitleNormalisationSchema = z.object({
+  enabled: z.boolean({ error: "must be a boolean" }).default(false),
+});
+
 const AggregatorSchema = z.object({
   searchTimeoutMs: z.number().int().positive().default(10000),
   maxResults: z.number().int().positive().default(1000),
@@ -335,6 +344,7 @@ const AggregatorSchema = z.object({
     enabled: false,
     minConfidence: "high",
   }),
+  titleNormalisation: TitleNormalisationSchema.default({ enabled: false }),
   quotaDefaults: PartialQuotasSchema.default({}),
 });
 
@@ -747,6 +757,9 @@ export function loadRuntimeConfig(
       languageInference: {
         enabled: config.aggregator.languageInference.enabled,
         minConfidence: config.aggregator.languageInference.minConfidence,
+      },
+      titleNormalisation: {
+        enabled: config.aggregator.titleNormalisation.enabled,
       },
     },
     indexers,

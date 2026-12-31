@@ -106,7 +106,8 @@ Every HTTP request emits one `msg: "request"` line. Core fields (`method`, `path
     "high": 9,
     "medium": 3,
     "abstained": 28
-  }
+  },
+  "titleRewrites": 3
 }
 ```
 
@@ -118,6 +119,7 @@ Every HTTP request emits one `msg: "request"` line. Core fields (`method`, `path
   - `items` — number of items returned in the RSS response; `total` — `<newznab:response total>` value: merged unique count plus remaining upstream rows estimated from indexers that reported `upstreamTotal` (see [`configuration.md`](configuration.md#result-limits-and-upstream-widening)).
   - `indexers` — compact per-indexer outcome map for enabled indexers that were queried: `{ status: "success", items: N, pages: P, upstreamTotal?, partial? }` on success, or `{ status: "error", reason, pages: 0 }` where `reason` is `timeout`, `network`, `http_status`, or `invalid_response`. `pages` is the number of upstream pages fetched for that indexer in this search; `upstreamTotal` is the indexer's reported `<newznab:response total>` when present; `partial: true` means more upstream rows remained than were fetched (page cap, time budget, or a later-page error while earlier pages were kept).
   - `languages` — summary of title-based language inference across the returned items: `inferred` is the number of returned items that received inferred `language`/`subs` attributes, split into `high` and `medium` by confidence; `abstained` is every other returned item (inference disabled, upstream `language` present, no markers, ambiguity, or below `minConfidence`). `inferred + abstained = items`; no titles or language values are logged.
+  - `titleRewrites` — number of returned items whose title was rewritten by opt-in title normalisation (`aggregatorTitleNormalised="true"`); `0` when disabled or nothing matched. No titles are logged.
 - **Grab requests** (`t=get`): `indexer` is the resolved indexer name from the signed token. Streamed `bytes` is not logged: the request line is emitted when the response starts, before the NZB body is streamed to the client, so measuring it would require delaying the log line until the body completes.
 - **Caps requests** (`t=caps`): no extra search fields.
 - **Request log level**: `/api` requests log at `info`; `/healthz`, `/readyz`, and `/metrics` requests log at `debug` (so `info` logs stay quiet with health probes and scrapes).

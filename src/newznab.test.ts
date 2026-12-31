@@ -815,3 +815,98 @@ test("mapItem kind auto uses the TV anchor for episode titles and the movie tabl
   }) as MappedItem;
   expect(attrsByName(movie).get("language")).toBeUndefined();
 });
+
+test("mapItem title normalisation disabled or absent leaves title and attrs byte-identical", () => {
+  const parsed = parsedItem({
+    title: "Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+    attrs: [{ name: "usenetdate", value: "2024-01-01" }],
+  });
+  const baseline = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+  }) as MappedItem;
+  const disabled = mapItem(parsed, {
+    indexer: indexer(),
+    grabUrlBuilder: signingBuilder().grabUrlBuilder,
+    titleNormalisation: { enabled: false, kind: "tv" },
+  }) as MappedItem;
+  expect(disabled.title).toBe(parsed.title);
+  expect(disabled.title).toBe(baseline.title);
+  expect(disabled.attrs).toEqual(baseline.attrs);
+  expect(disabled.attrs.some((attr) => attr.name.startsWith("aggregatorTitle"))).toBe(false);
+});
+
+test("mapItem title normalisation enabled rewrites title and emits provenance attrs", () => {
+  const item = mapItem(
+    parsedItem({
+      title: "Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+      attrs: [{ name: "usenetdate", value: "2024-01-01" }],
+    }),
+    {
+      indexer: indexer(),
+      grabUrlBuilder: signingBuilder().grabUrlBuilder,
+      titleNormalisation: { enabled: true, kind: "tv" },
+    },
+  ) as MappedItem;
+  expect(item.title).toBe("Breaking.Bad.S01E01.German.EAC3.5.1.DL.2160p.WEB.SDR.HEVC-NIMA4K");
+  const attrs = attrsByName(item);
+  expect(attrs.get("aggregatorTitleNormalised")).toBe("true");
+  expect(attrs.get("aggregatorTitleRewrites")).toBe("EAC3D→EAC3;+5.1");
+  expect(attrs.get("usenetdate")).toBe("2024-01-01");
+  expect(attrs.get("sourceIndexerName")).toBe("alpha");
+  // The original glued token is never emitted in the title.
+  expect(item.attrs.some((attr) => attr.name === "aggregatorOriginalTitle")).toBe(false);
+});
+
+test("mapItem title normalisation enabled leaves parseable titles unchanged without provenance attrs", () => {
+  const item = mapItem(
+    parsedItem({
+      title: "Movie.2024.1080p.WEB-DL.DDP5.1.H.264-GRP",
+      attrs: [],
+    }),
+    {
+      indexer: indexer(),
+      grabUrlBuilder: signingBuilder().grabUrlBuilder,
+      titleNormalisation: { enabled: true, kind: "movie" },
+    },
+  ) as MappedItem;
+  expect(item.title).toBe("Movie.2024.1080p.WEB-DL.DDP5.1.H.264-GRP");
+  expect(item.attrs.some((attr) => attr.name.startsWith("aggregatorTitle"))).toBe(false);
+});
+
+test("mapItem runs language inference on the original title before normalising", () => {
+  const item = mapItem(
+    parsedItem({
+      title: "Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K",
+      attrs: [],
+    }),
+    {
+      indexer: indexer(),
+      grabUrlBuilder: signingBuilder().grabUrlBuilder,
+      languageInference: { enabled: true, minConfidence: "high", kind: "tv" },
+      titleNormalisation: { enabled: true, kind: "tv" },
+    },
+  ) as MappedItem;
+  expect(item.title).toBe("Breaking.Bad.S01E01.German.EAC3.5.1.DL.2160p.WEB.SDR.HEVC-NIMA4K");
+  const attrs = attrsByName(item);
+  expect(attrs.get("language")).toBe("German,English");
+  expect(attrs.get("aggregatorLanguageConfidence")).toBe("high");
+  expect(attrs.get("aggregatorLanguageMatched")).toBe("GERMAN|DL(non-adjacent)");
+  expect(attrs.get("aggregatorTitleNormalised")).toBe("true");
+  expect(attrs.get("aggregatorTitleRewrites")).toBe("EAC3D→EAC3;+5.1");
+});
+
+test("mapItem title normalisation kind auto uses the TV episode anchor", () => {
+  const item = mapItem(
+    parsedItem({
+      title: "Show.S01E01.EAC3D.1080p.WEB-DL",
+      attrs: [],
+    }),
+    {
+      indexer: indexer(),
+      grabUrlBuilder: signingBuilder().grabUrlBuilder,
+      titleNormalisation: { enabled: true, kind: "auto" },
+    },
+  ) as MappedItem;
+  expect(item.title).toBe("Show.S01E01.EAC3.5.1.1080p.WEB-DL");
+});

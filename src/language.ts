@@ -161,6 +161,20 @@ const EXPLICIT_AUDIO_TOKENS: Readonly<Record<string, string>> = {
   castellano: "Spanish",
 };
 
+/**
+ * Languages where a scene `DL` (dual-language) marker conventionally means
+ * "local language + English" (e.g. `German.DL` -> German + English). Used
+ * only for non-adjacent `DL` markers after a single concrete DL language;
+ * adjacent `German.DL`/`Ger.DL` stays on the P0 path above.
+ */
+export const DL_LANGUAGES: ReadonlySet<string> = new Set([
+  "German",
+  "French",
+  "Italian",
+  "Spanish",
+  "Polish",
+]);
+
 /** Subtitle markers that classify preceding language tokens as subtitles. */
 const SUBTITLE_MARKERS = new Set([
   "sub",
@@ -344,7 +358,10 @@ function noMatch(): InferredLanguages {
  * 3. Bare whole-token language names/codes (P1).
  * 4. A bare DUB/DUBBED marker yields `Dubbed` only when no concrete language
  *    matched; `-DUB` is treated as a release-group suffix and ignored.
- * 5. Ambiguous markers (MULTI, ML, DL, Dual.Audio, Original, VO, ...) and
+ * 5. A non-adjacent whole-token `DL` (not `WEB-DL`/`WEB.DL`/`-DL`) adds
+ *    English when exactly one concrete audio language from `DL_LANGUAGES`
+ *    matched; marker `DL(non-adjacent)` is recorded.
+ * 6. Ambiguous markers (MULTI, ML, Dual.Audio, Original, VO, ...) and
  *    absent markers abstain: `confidence: "none"`, empty audio/subs/matched.
  *    English is never inferred from the absence of markers.
  */
@@ -448,6 +465,7 @@ export function inferLanguages(title: string, kind: MediaKind): InferredLanguage
   const p1Audio: string[] = [];
   const p1Matched: string[] = [];
   let dubMarker: string | undefined;
+  const nonAdjacentDlMarkers: string[] = [];
 
   for (let index = start; index < end; index += 1) {
     if (consumed.has(index) || subIndices.has(index)) {
@@ -566,9 +584,15 @@ export function inferLanguages(title: string, kind: MediaKind): InferredLanguage
     if (lower === "dl") {
       const previous = index > 0 ? tokens[index - 1] : undefined;
       if (previous !== undefined && previous.lower === "web") {
-        // WEB-DL is a source tag, never the `DL` marker.
+        // WEB-DL / WEB.DL is a source tag, never the `DL` marker.
         consumed.add(index);
         continue;
+      }
+      if (!token.delimiterBefore.includes("-")) {
+        // Standalone whole-token `DL` (e.g. `German.1080p.DL` or
+        // `French.1080p.WEB-DL.DL`): dual-language marker recognised after
+        // the audio pass. `-DL` is a release-group suffix and ignored.
+        nonAdjacentDlMarkers.push(token.raw.toUpperCase());
       }
       consumed.add(index);
       continue;
@@ -603,6 +627,21 @@ export function inferLanguages(title: string, kind: MediaKind): InferredLanguage
   } else if (dubMarker !== undefined) {
     audio = ["Dubbed"];
     audioMatched = [dubMarker];
+  }
+
+  // Non-adjacent dual-language marker: a standalone `DL` anywhere after the
+  // anchor paired with exactly one known DL language adds English (the scene
+  // `DL` convention). Explicit multi-language lists (length > 1) and titles
+  // without a concrete language are left untouched; `ML` stays an abstain
+  // marker. Precedence and anchor confidence rules are unchanged.
+  if (
+    nonAdjacentDlMarkers.length > 0 &&
+    audio.length === 1 &&
+    DL_LANGUAGES.has(audio[0]) &&
+    !audio.includes("English")
+  ) {
+    audio = [...audio, "English"];
+    audioMatched = [...audioMatched, "DL(non-adjacent)"];
   }
 
   if (audio.length === 0 && subs.length === 0) {

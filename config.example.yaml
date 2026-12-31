@@ -106,6 +106,14 @@ aggregator:
     # Must be `high` or `medium`. Default: high.
     minConfidence: high
 
+  titleNormalisation:
+    # Must be a boolean. Default: false.
+    # Opt-in: rewrites release-title tokens AIOStreams cannot parse into forms
+    # its parser understands (e.g. EAC3D -> EAC3 5.1). Titles are only altered
+    # after the movie-year / TV episode anchor; original titles are kept when
+    # disabled and language inference always reads the original title.
+    enabled: false
+
   # Optional default quota fields merged UNDER each indexer's finite
   # `quotas.<unit>` entries; indexer values win field by field. Only units
   # present under an indexer's `quotas` are enabled. Finite limits require

@@ -29,11 +29,28 @@ Every result carries a `newznab:attr` named `sourceIndexerName` set to the confi
 
 Enclosure URLs point back at the aggregator's `/api?t=get`, never directly at an upstream host. AIOStreams fetches the enclosure URL itself, so the NZB is streamed by the aggregator (`Content-Type: application/x-nzb`, `Content-Disposition: attachment`), which uses the resolved indexer's API key, proxy, and User-Agent.
 
+## What AIOStreams reads: attributes vs title
+
+AIOStreams (verified against v2.39.2) reads **only** the `newznab:attr` names `language` (audio) and `subs` (subtitles) from a result. Every other attribute the aggregator passes through (including `aggregatorLanguage*` and `aggregatorTitle*` provenance) is ignored by AIOStreams' parser and filters.
+
+Everything else is parsed from the result **title** by AIOStreams' own whole-token regexes:
+
+- resolution (`2160p`, `1080p`, `4K`, `UHD`, ...),
+- source/quality (`WEB-DL`, `WEBRip`, `BluRay`, `REMUX`, `HDTV`, `CAM`, ...),
+- codec (`x264`/`h264`/`AVC`, `x265`/`hevc`/`HEVC`, `AV1`, `VC-1`, ...),
+- audio format (`DD+`/`EAC3`/`DDP`, `DD`/`AC3`, `DTS`, `DTS-HD`, `DTS-HD MA`, `TrueHD`, `AAC`, `FLAC`, `Opus`, `PCM`, `Atmos`),
+- audio channels (`2.0`, `5.1`, `6.1`, `7.1`),
+- visual tags (`SDR`, `HDR`, `HDR10`, `HDR10+`, `DV`, `HLG`, `10bit`, ...),
+- languages parsed from the title (unless overridden by the `language` attribute).
+
+Those regexes require delimiter boundaries around tokens (`whitespace`, `.`, `_`, `-`, `,`, `(`, `)`, `[`, `]`). Most scene spellings already work as-is, including `DOVI`/`Dolby.Vision`, `HDR10PLUS`, `H265`, `AVC`, `WEBDL`, `BLURAY`, `UHD`, `DD5.1`, and `DDP5.1`. Glued spellings such as `EAC3D` (trailing `D` breaks the audio-tag boundary) and `AAC2.0` (channel attached to codec) are dropped by AIOStreams. With `aggregator.titleNormalisation.enabled: true` the aggregator rewrites only those unparseable tokens (e.g. `EAC3D` → `EAC3 5.1`, `AAC2.0` → `AAC 2.0`), preserving delimiters and adding `aggregatorTitleNormalised`/`aggregatorTitleRewrites` provenance; see [`configuration.md`](configuration.md#title-normalisation-opt-in) for the exact rules. Titles are unchanged when the option is off.
+
 ## Language attributes and SEL filters
 
 AIOStreams derives stream languages from the Newznab `language` (audio) and `subs` (subtitles) attributes. Many upstream indexers never emit them, leaving every stream `Unknown`. With `aggregator.languageInference.enabled: true` the aggregator infers languages from release titles (Sonarr/Radarr-style marker tables, no LLM) for items that have no upstream `language` attribute, so AIOStreams language filters can match marked releases:
 
 - Attributes use AIOStreams-normalisable names, for example `English`, `German`, `French`, `Portuguese (Brazil)`, `Latino`, and comma-joined multi-language lists (`German,English`).
+- A non-adjacent dual-language `DL` token (e.g. `Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K`) infers `German,English` for German/French/Italian/Spanish/Polish releases, recorded as `DL(non-adjacent)` in `aggregatorLanguageMatched`.
 - Upstream `language`/`subs` attributes are never overridden.
 - Unmarked titles — including most unmarked English scene releases — abstain and remain `Unknown`. Because of that, keep "unknown allowed" unless you only want marked releases.
 

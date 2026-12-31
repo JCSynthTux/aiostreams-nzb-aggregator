@@ -467,6 +467,64 @@ test("invalid aggregator.languageInference fails startup naming the field withou
   }
 });
 
+test("aggregator.titleNormalisation defaults to disabled and accepts true", () => {
+  const defaultConfig = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  );
+  expect(defaultConfig.aggregator.titleNormalisation).toEqual({ enabled: false });
+
+  const enabledConfig = withFixture(
+    {
+      config: baseConfig({ aggregator: { titleNormalisation: { enabled: true } } }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(enabledConfig.aggregator.titleNormalisation).toEqual({ enabled: true });
+
+  const emptyConfig = withFixture(
+    {
+      config: baseConfig({ aggregator: { titleNormalisation: {} } }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(emptyConfig.aggregator.titleNormalisation).toEqual({ enabled: false });
+});
+
+test("invalid aggregator.titleNormalisation fails startup naming the field without secrets", () => {
+  for (const bad of ["yes", "false", 1, null, []]) {
+    withFixture(
+      {
+        config: baseConfig({ aggregator: { titleNormalisation: { enabled: bad } } }),
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("aggregator.titleNormalisation.enabled");
+      },
+    );
+  }
+  for (const bad of ["on", 1, true]) {
+    withFixture(
+      {
+        config: baseConfig({ aggregator: { titleNormalisation: bad } }),
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("aggregator.titleNormalisation");
+      },
+    );
+  }
+});
+
 test("resolved warn log level from config suppresses info request logs and keeps warnings", () => {
   let buffer = "";
   const sink: WritableSink = {

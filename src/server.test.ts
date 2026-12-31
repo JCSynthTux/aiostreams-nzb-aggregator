@@ -152,6 +152,7 @@ function makeConfig(options: ConfigOptions = {}): RuntimeConfig {
       defaultCats: DEFAULT_CATS,
       dedupAcrossIndexers: false,
       languageInference: { enabled: false, minConfidence: "high" },
+      titleNormalisation: { enabled: false },
       ...options.aggregator,
     },
     indexers: options.indexers ?? [],
