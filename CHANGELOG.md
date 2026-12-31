@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.11.1] - 2026-12-31
+
+### Fixed
+
+- **observability:** polish dashboard units, tables and quota panels after visual review ([b397de0](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/b397de01614bbc1c476ba8d3935d3e8c796e8770))
+
 ## [0.11.0] - 2026-12-31
 
 ### Added
