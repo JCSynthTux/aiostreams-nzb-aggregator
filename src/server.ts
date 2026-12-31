@@ -68,7 +68,9 @@ export function createRuntimeDeps(
   options: RuntimeAppOptions = {},
 ): AppDeps {
   const registry = createRegistry();
-  const metrics = createAggregatorMetrics(registry);
+  const metrics = createAggregatorMetrics(registry, {
+    indexers: config.indexers.map((indexer) => indexer.name),
+  });
   const upstream = createUpstreamClient({ metrics, logger });
   const search = createSearchService({
     config,

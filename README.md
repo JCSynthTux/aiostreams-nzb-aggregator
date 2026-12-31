@@ -120,7 +120,7 @@ If AIOStreams uses its own addon proxy (`ADDON_PROXY` / `ADDON_PROXY_CONFIG`), e
 
 ## Metrics summary
 
-`GET /metrics` is unauthenticated Prometheus text format (0.0.4). Metrics are process-local and reset on restart.
+`GET /metrics` is unauthenticated Prometheus text format (0.0.4). Metrics are process-local and reset on restart. Every family and every label combination for configured indexers (enabled or disabled) is pre-registered at 0 on a fresh process, including all histogram buckets, so dashboards show zero lines instead of gaps before first traffic.
 
 | Metric                                        | Type      | Labels              | Meaning                                                      |
 | --------------------------------------------- | --------- | ------------------- | ------------------------------------------------------------ |

@@ -2,16 +2,22 @@ export type LabelValues = Record<string, string> | readonly string[];
 
 export interface CounterHandle {
   inc(labels?: LabelValues, value?: number): void;
+  /** Create the series at zero so it is rendered before the first increment. */
+  preregister(labels?: LabelValues): void;
 }
 
 export interface GaugeHandle {
   inc(labels?: LabelValues, value?: number): void;
   dec(labels?: LabelValues, value?: number): void;
   set(value: number, labels?: LabelValues): void;
+  /** Create the series at zero so it is rendered before the first update. */
+  preregister(labels?: LabelValues): void;
 }
 
 export interface HistogramHandle {
   observe(value: number, labels?: LabelValues): void;
+  /** Create the series at zero so every bucket and sum/count is rendered. */
+  preregister(labels?: LabelValues): void;
 }
 
 export interface MetricsRegistry {
@@ -209,6 +215,9 @@ export function createRegistry(): MetricsRegistry {
           const series = getOrCreateSeries(family, labelValues);
           series.value += value;
         },
+        preregister(labelValues?: LabelValues): void {
+          getOrCreateSeries(family, labelValues);
+        },
       };
     },
 
@@ -226,6 +235,9 @@ export function createRegistry(): MetricsRegistry {
         set(value: number, labelValues?: LabelValues): void {
           const series = getOrCreateSeries(family, labelValues);
           series.value = value;
+        },
+        preregister(labelValues?: LabelValues): void {
+          getOrCreateSeries(family, labelValues);
         },
       };
     },
@@ -248,6 +260,9 @@ export function createRegistry(): MetricsRegistry {
             }
           }
           series.bucketCounts[family.buckets.length] += 1;
+        },
+        preregister(labelValues?: LabelValues): void {
+          getOrCreateSeries(family, labelValues);
         },
       };
     },
@@ -358,7 +373,19 @@ export interface AggregatorMetrics {
   };
 }
 
-export function createAggregatorMetrics(registry: MetricsRegistry): AggregatorMetrics {
+export interface AggregatorMetricsOptions {
+  /**
+   * Configured indexer names (enabled and disabled). Every label combination
+   * for these indexers is pre-registered at zero so dashboards show zero
+   * series on a fresh process instead of gaps until first traffic.
+   */
+  indexers?: readonly string[];
+}
+
+export function createAggregatorMetrics(
+  registry: MetricsRegistry,
+  options: AggregatorMetricsOptions = {},
+): AggregatorMetrics {
   const indexerRequests = registry.counter(
     "aggregator_indexer_requests_total",
     "Total upstream indexer requests by indexer and outcome.",
@@ -403,6 +430,24 @@ export function createAggregatorMetrics(registry: MetricsRegistry): AggregatorMe
     [],
     DEFAULT_HISTOGRAM_BUCKETS,
   );
+
+  // Unlabeled histograms are created with a zero series at registration, but
+  // call preregister explicitly so the lifecycle stays obvious and covered.
+  searchDuration.preregister();
+
+  for (const indexer of options.indexers ?? []) {
+    indexerRequestDuration.preregister([indexer]);
+    grabDuration.preregister([indexer]);
+    activeUpstream.preregister([indexer]);
+    searchResults.preregister([indexer]);
+    grabs.preregister([indexer]);
+    for (const status of UPSTREAM_STATUSES) {
+      indexerRequests.preregister([indexer, status]);
+    }
+    for (const reason of UPSTREAM_ERROR_REASONS) {
+      indexerErrors.preregister([indexer, reason]);
+    }
+  }
 
   return {
     indexerRequestsTotal: {

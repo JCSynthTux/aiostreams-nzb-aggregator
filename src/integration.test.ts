@@ -828,7 +828,9 @@ test("auth failures, unknown search types, and foreign-origin enclosure drops be
     expect(parsed.response["@_total"]).toBe("2");
 
     const metricsBody = await (await harness.app.request("/metrics")).text();
-    expect(metricsBody).not.toContain('aggregator_indexer_errors_total{indexer="alpha"');
+    expect(metricsBody).toContain(
+      'aggregator_indexer_errors_total{indexer="alpha",reason="invalid_response"} 0',
+    );
     expect(metricsBody).toContain('aggregator_search_results_total{indexer="alpha"} 2');
   } finally {
     await harness.cleanup();
@@ -984,7 +986,9 @@ test("metrics endpoint reflects searches, per-indexer requests/status, grabs, er
     expect(body).toContain(
       'aggregator_indexer_errors_total{indexer="beta",reason="http_status"} 2',
     );
-    expect(body).not.toContain('aggregator_indexer_errors_total{indexer="alpha"');
+    expect(body).toContain(
+      'aggregator_indexer_errors_total{indexer="alpha",reason="invalid_response"} 0',
+    );
     expect(body).toContain('aggregator_grabs_total{indexer="alpha"} 1');
     expect(body).toContain('aggregator_grab_duration_seconds_count{indexer="alpha"} 1');
     expect(body).toContain('aggregator_indexer_request_duration_seconds_count{indexer="alpha"} 3');

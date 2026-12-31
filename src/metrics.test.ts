@@ -34,6 +34,115 @@ test("fresh registry renders unlabeled counters at zero and HELP/TYPE lines", ()
   expect(rendered).toContain("aggregator_search_duration_seconds_count 0");
 });
 
+test("configured indexers are pre-registered at zero for every histogram, counter, and gauge", () => {
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry, { indexers: ["althub", "miatrix", "idle"] });
+  const rendered = registry.render();
+
+  for (const indexer of ["althub", "miatrix", "idle"]) {
+    for (const bucket of [0.005, 0.1, 0.5, 30, "+Inf"]) {
+      if (bucket === "+Inf") {
+        expect(rendered).toContain(
+          `aggregator_indexer_request_duration_seconds_bucket{indexer="${indexer}",le="+Inf"} 0`,
+        );
+        expect(rendered).toContain(
+          `aggregator_grab_duration_seconds_bucket{indexer="${indexer}",le="+Inf"} 0`,
+        );
+      } else {
+        expect(rendered).toContain(
+          `aggregator_indexer_request_duration_seconds_bucket{indexer="${indexer}",le="${bucket}"} 0`,
+        );
+        expect(rendered).toContain(
+          `aggregator_grab_duration_seconds_bucket{indexer="${indexer}",le="${bucket}"} 0`,
+        );
+      }
+    }
+    expect(rendered).toContain(
+      `aggregator_indexer_request_duration_seconds_sum{indexer="${indexer}"} 0`,
+    );
+    expect(rendered).toContain(
+      `aggregator_indexer_request_duration_seconds_count{indexer="${indexer}"} 0`,
+    );
+    expect(rendered).toContain(`aggregator_grab_duration_seconds_sum{indexer="${indexer}"} 0`);
+    expect(rendered).toContain(`aggregator_grab_duration_seconds_count{indexer="${indexer}"} 0`);
+    for (const status of UPSTREAM_STATUSES) {
+      expect(rendered).toContain(
+        `aggregator_indexer_requests_total{indexer="${indexer}",status="${status}"} 0`,
+      );
+    }
+    for (const reason of UPSTREAM_ERROR_REASONS) {
+      expect(rendered).toContain(
+        `aggregator_indexer_errors_total{indexer="${indexer}",reason="${reason}"} 0`,
+      );
+    }
+    expect(rendered).toContain(`aggregator_search_results_total{indexer="${indexer}"} 0`);
+    expect(rendered).toContain(`aggregator_grabs_total{indexer="${indexer}"} 0`);
+    expect(rendered).toContain(`aggregator_active_upstream_requests{indexer="${indexer}"} 0`);
+    expect(registry.get("aggregator_indexer_request_duration_seconds", [indexer])).toBe(0);
+    expect(registry.get("aggregator_indexer_requests_total", [indexer, "success"])).toBe(0);
+  }
+  expect(rendered).toContain('aggregator_search_duration_seconds_bucket{le="0.1"} 0');
+  expect(rendered).toContain("aggregator_search_duration_seconds_count 0");
+
+  // Every bucket boundary appears exactly once per series (no duplicate +Inf).
+  for (const indexer of ["althub", "miatrix", "idle"]) {
+    const infLines = rendered
+      .split("\n")
+      .filter((line) =>
+        line.startsWith(
+          `aggregator_indexer_request_duration_seconds_bucket{indexer="${indexer}",le="+Inf"}`,
+        ),
+      );
+    expect(infLines).toHaveLength(1);
+  }
+  expect(rendered).toBe(registry.render());
+
+  // Observations update the pre-registered series in place.
+  metrics.indexerRequestDurationSeconds.observe("althub", 0.75);
+  metrics.indexerRequestsTotal.inc("althub", "success");
+  metrics.indexerErrorsTotal.inc("althub", "http_status");
+  metrics.grabDurationSeconds.observe("miatrix", 0.25);
+  const updated = registry.render();
+  expect(updated).toContain(
+    'aggregator_indexer_request_duration_seconds_bucket{indexer="althub",le="0.5"} 0',
+  );
+  expect(updated).toContain(
+    'aggregator_indexer_request_duration_seconds_bucket{indexer="althub",le="1"} 1',
+  );
+  expect(updated).toContain(
+    'aggregator_indexer_request_duration_seconds_count{indexer="althub"} 1',
+  );
+  expect(updated).toContain(
+    'aggregator_indexer_requests_total{indexer="althub",status="success"} 1',
+  );
+  expect(updated).toContain(
+    'aggregator_indexer_errors_total{indexer="althub",reason="http_status"} 1',
+  );
+  expect(updated).toContain('aggregator_grab_duration_seconds_count{indexer="miatrix"} 1');
+  expect(updated).toContain('aggregator_grab_duration_seconds_count{indexer="idle"} 0');
+});
+
+test("raw handles pre-register a labeled series at zero on demand", () => {
+  const registry = createRegistry();
+  const counter = registry.counter("c", "Help", ["k"]);
+  const gauge = registry.gauge("g", "Help", ["k"]);
+  const histogram = registry.histogram("h", "Help", ["k"], [1, 5]);
+  expect(registry.render()).not.toContain('c{k="a"}');
+  counter.preregister(["a"]);
+  gauge.preregister({ k: "a" });
+  histogram.preregister(["a"]);
+  const rendered = registry.render();
+  expect(rendered).toContain('c{k="a"} 0');
+  expect(rendered).toContain('g{k="a"} 0');
+  expect(rendered).toContain('h_bucket{k="a",le="1"} 0');
+  expect(rendered).toContain('h_bucket{k="a",le="5"} 0');
+  expect(rendered).toContain('h_bucket{k="a",le="+Inf"} 0');
+  expect(rendered).toContain('h_sum{k="a"} 0');
+  expect(rendered).toContain('h_count{k="a"} 0');
+  expect(registry.get("c", ["a"])).toBe(0);
+  expect(registry.get("h", ["a"])).toBe(0);
+});
+
 test("labeled counters, gauges, and histograms render Prometheus text 0.0.4", () => {
   const registry = createRegistry();
   const requests = registry.counter("aggregator_indexer_requests_total", "Total requests.", [

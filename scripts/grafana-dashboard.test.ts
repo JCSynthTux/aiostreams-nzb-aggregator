@@ -14,6 +14,7 @@ interface Panel {
   title: string;
   type: string;
   datasource?: { type?: string; uid?: string };
+  fieldConfig?: { defaults?: { min?: number; noValue?: string } };
   targets?: Target[];
 }
 
@@ -138,6 +139,8 @@ describe("Grafana dashboard", () => {
     for (const panel of dashboard.panels) {
       expect(panel.datasource).toEqual(expectedDatasource);
       expect(panel.targets?.length ?? 0).toBeGreaterThan(0);
+      expect(panel.fieldConfig?.defaults?.noValue).toBe("0");
+      expect(panel.fieldConfig?.defaults?.min).toBe(0);
       for (const target of panel.targets ?? []) {
         expect(target.datasource).toEqual(expectedDatasource);
       }

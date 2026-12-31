@@ -57,7 +57,9 @@ data:
                   }
                 ]
               },
-              "unit": "reqps"
+              "unit": "reqps",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -117,7 +119,9 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -177,7 +181,9 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -245,7 +251,9 @@ data:
                   }
                 ]
               },
-              "unit": "percentunit"
+              "unit": "percentunit",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -305,7 +313,9 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -395,7 +405,9 @@ data:
                   }
                 ]
               },
-              "unit": "s"
+              "unit": "s",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -507,7 +519,9 @@ data:
                   }
                 ]
               },
-              "unit": "s"
+              "unit": "s",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -608,7 +622,9 @@ data:
                   }
                 ]
               },
-              "unit": "reqps"
+              "unit": "reqps",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -698,7 +714,9 @@ data:
                   }
                 ]
               },
-              "unit": "reqps"
+              "unit": "reqps",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -788,7 +806,9 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -849,7 +869,8 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -909,7 +930,8 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -998,7 +1020,9 @@ data:
                   }
                 ]
               },
-              "unit": "reqps"
+              "unit": "reqps",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -1088,7 +1112,9 @@ data:
                   }
                 ]
               },
-              "unit": "s"
+              "unit": "s",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -1200,7 +1226,9 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
@@ -1267,7 +1295,9 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "min": 0,
+              "noValue": "0"
             },
             "overrides": []
           },
