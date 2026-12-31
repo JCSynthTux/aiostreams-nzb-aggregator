@@ -7,7 +7,7 @@ Bundled Grafana 10/11 dashboard for the aggregator's Prometheus metrics:
 - `provisioning/datasources/datasources.yaml` — commented example Prometheus datasource.
 - `dashboard-configmap.yaml` — generated Kubernetes ConfigMap with the `grafana_dashboard: "1"` label; do not edit by hand.
 
-The dashboard uses a `DS_PROMETHEUS` datasource variable so it can be pointed at any Prometheus datasource, plus `instance` and `indexer` filters. Panels cover search rate and latency, upstream request rate/errors/latency per indexer, results and results share, NZB grabs by indexer, grab latency, peak in-flight upstream requests (5-minute `max_over_time` of the instantaneous gauge), and a 24h error table. Every query only uses metric families documented in [`../../docs/observability.md`](../../docs/observability.md#metrics-reference).
+The dashboard uses a `DS_PROMETHEUS` datasource variable so it can be pointed at any Prometheus datasource, plus `instance` and `indexer` filters. Panels are grouped into **Overview**, **Search**, **Indexers**, **NZB grabs**, **Quotas**, and **Errors & health** sections. Highlights include 24h search/grab stat panels, latency quantiles (p50/p90/p99), per-indexer request/error/latency breakdowns, a **Peak upstream concurrency (5m)** bar chart showing the 5-minute `max_over_time` peak of the instantaneous in-flight gauge per indexer, quota usage bar gauges and tables, and a 24h error table. Every query only uses metric families documented in [`../../docs/observability.md`](../../docs/observability.md#metrics-reference).
 
 ## Import via the Grafana UI
 

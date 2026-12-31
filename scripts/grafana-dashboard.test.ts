@@ -6,7 +6,32 @@ import { createAggregatorMetrics, createRegistry } from "../src/metrics.ts";
 interface Target {
   expr?: string;
   refId?: string;
+  instant?: boolean;
+  format?: string;
   datasource?: { type?: string; uid?: string };
+}
+
+interface ThresholdStep {
+  color?: string;
+  value?: number | null;
+}
+
+interface FieldOverride {
+  matcher?: { id?: string; options?: string };
+  properties?: Array<{ id?: string; value?: unknown }>;
+}
+
+interface PanelOptions {
+  graphMode?: string;
+  orientation?: string;
+  textMode?: string;
+  reduceOptions?: { calcs?: string[]; fields?: string; values?: boolean };
+  legend?: { displayMode?: string; placement?: string; showLegend?: boolean };
+  tooltip?: { mode?: string; sort?: string };
+  xField?: string;
+  showValue?: string;
+  barWidth?: number;
+  groupWidth?: number;
 }
 
 interface Panel {
@@ -14,17 +39,31 @@ interface Panel {
   title: string;
   description?: string;
   type: string;
+  collapsed?: boolean;
+  panels?: Panel[];
+  gridPos?: { h: number; w: number; x: number; y: number };
   datasource?: { type?: string; uid?: string };
   fieldConfig?: {
     defaults?: {
       min?: number;
+      max?: number;
       noValue?: string;
       unit?: string;
       decimals?: number;
-      mappings?: Array<{ type?: string; options?: Record<string, { text?: string }> }>;
-      custom?: { spanNulls?: boolean | number };
+      mappings?: Array<{
+        type?: string;
+        options?: Record<string, { text?: string; color?: string }>;
+      }>;
+      custom?: {
+        spanNulls?: boolean | number;
+        drawStyle?: string;
+        stacking?: { mode?: string };
+      };
+      thresholds?: { mode?: string; steps?: ThresholdStep[] };
     };
+    overrides?: FieldOverride[];
   };
+  options?: PanelOptions;
   targets?: Target[];
   transformations?: Array<{ id?: string; options?: Record<string, unknown> }>;
 }
@@ -42,8 +81,13 @@ interface Variable {
 interface Dashboard {
   uid: string;
   title: string;
+  description?: string;
+  editable?: boolean;
+  graphTooltip?: number;
   schemaVersion: number;
   refresh: string;
+  timezone?: string;
+  tags?: string[];
   time: { from: string; to: string };
   panels: Panel[];
   templating: { list: Variable[] };
@@ -76,6 +120,14 @@ const datasourcesProvisioningPath = resolve(
 const dashboardText = readFileSync(dashboardPath, "utf8");
 const dashboard = JSON.parse(dashboardText) as Dashboard;
 const expectedDatasource = { type: "prometheus", uid: `\${DS_PROMETHEUS}` };
+
+const sectionTitles = ["Overview", "Search", "Indexers", "NZB grabs", "Quotas", "Errors & health"];
+
+const semanticColors = {
+  green: "#73BF69",
+  yellow: "#FADE2A",
+  red: "#F2495C",
+};
 
 function variableQueryText(query: Variable["query"]): string {
   if (typeof query === "string") {
@@ -121,13 +173,22 @@ function allPanelTargets(): Array<{ panel: Panel; target: Target }> {
   );
 }
 
+function nonRowPanels(): Panel[] {
+  return dashboard.panels.filter((panel) => panel.type !== "row");
+}
+
 describe("Grafana dashboard", () => {
   test("is a Grafana 10/11 dashboard with datasource and filter variables", () => {
     expect(dashboard.uid).toBe("aiostreams-nzb-aggregator");
     expect(dashboard.schemaVersion).toBeGreaterThanOrEqual(39);
     expect(dashboard.refresh).toBe("30s");
     expect(dashboard.time).toEqual({ from: "now-6h", to: "now" });
-    expect(dashboard.panels.length).toBe(23);
+    expect(dashboard.timezone).toBe("browser");
+    expect(dashboard.editable).toBe(true);
+    expect(dashboard.graphTooltip).toBe(1);
+    expect(dashboard.description?.length ?? 0).toBeGreaterThan(20);
+    expect(dashboard.tags).toEqual(["aiostreams", "newznab", "nzb"]);
+    expect(dashboard.panels.length).toBe(31);
 
     const variables = dashboard.templating.list;
     const datasource = variables.find((variable) => variable.type === "datasource");
@@ -154,18 +215,25 @@ describe("Grafana dashboard", () => {
     expect(indexer?.allValue).toBe(".*");
     expect(indexer?.regex).toBe("/.*/");
 
+    const rows = dashboard.panels.filter((panel) => panel.type === "row");
+    expect(rows.map((panel) => panel.title)).toEqual(sectionTitles);
+    for (const row of rows) {
+      expect(row.collapsed).toBe(false);
+      expect(row.datasource).toBeUndefined();
+      expect(row.panels).toEqual([]);
+    }
+
     for (const panel of dashboard.panels) {
       if (panel.type === "row") {
-        expect(panel.title).toBe("Quotas");
-        expect(panel.datasource).toBeUndefined();
         continue;
       }
       expect(panel.datasource).toEqual(expectedDatasource);
       expect(panel.targets?.length ?? 0).toBeGreaterThan(0);
+      expect(panel.description?.length ?? 0).toBeGreaterThan(0);
       const isLatency = panel.title.toLowerCase().includes("latency");
       if (isLatency) {
         // Latency panels carry the last quantile across quiet periods and show a gap only
-        // after the 30-minute window has no observations, so they do not force noValue "0".
+        // after the 30-minute/1-hour window has no observations, so they do not force noValue "0".
         expect(panel.fieldConfig?.defaults?.noValue).toBeUndefined();
         expect(panel.fieldConfig?.defaults?.custom?.spanNulls).toBe(true);
       } else {
@@ -178,7 +246,109 @@ describe("Grafana dashboard", () => {
     }
 
     const panelTypes = new Set(dashboard.panels.map((panel) => panel.type));
-    expect(panelTypes).toEqual(new Set(["row", "stat", "timeseries", "bargauge", "table"]));
+    expect(panelTypes).toEqual(
+      new Set(["row", "stat", "timeseries", "bargauge", "table", "barchart", "heatmap"]),
+    );
+  });
+
+  test("panels are grouped under section rows with a valid non-overlapping grid", () => {
+    const rows = dashboard.panels.filter((panel) => panel.type === "row");
+    expect(rows.map((panel) => panel.title)).toEqual(sectionTitles);
+
+    const panelIds = dashboard.panels.map((panel) => panel.id);
+    expect(new Set(panelIds).size).toBe(panelIds.length);
+    for (const panel of dashboard.panels) {
+      if (panel.type !== "row") {
+        expect(Number.isInteger(panel.id)).toBe(true);
+      }
+    }
+
+    let currentSection: string | undefined;
+    let rowIndex = 0;
+    for (const panel of dashboard.panels) {
+      const gridPos = panel.gridPos;
+      expect(gridPos).toBeDefined();
+      if (!gridPos) {
+        continue;
+      }
+      expect(Number.isInteger(gridPos.x)).toBe(true);
+      expect(Number.isInteger(gridPos.y)).toBe(true);
+      expect(gridPos.x).toBeGreaterThanOrEqual(0);
+      expect(gridPos.y).toBeGreaterThanOrEqual(0);
+      expect(gridPos.w).toBeGreaterThan(0);
+      expect(gridPos.h).toBeGreaterThan(0);
+      expect(gridPos.x + gridPos.w).toBeLessThanOrEqual(24);
+
+      if (panel.type === "row") {
+        expect(gridPos).toEqual({ h: 1, w: 24, x: 0, y: gridPos.y });
+        expect(panel.title).toBe(sectionTitles[rowIndex]);
+        rowIndex += 1;
+        currentSection = panel.title;
+        continue;
+      }
+
+      expect(currentSection).toBeDefined();
+      const currentRow = rows.find((row) => row.title === currentSection);
+      expect(gridPos.y).toBeGreaterThanOrEqual((currentRow?.gridPos?.y ?? 0) + 1);
+    }
+    expect(rowIndex).toBe(sectionTitles.length);
+
+    // Panels may not overlap each other or any section row.
+    for (let i = 0; i < dashboard.panels.length; i += 1) {
+      for (let j = i + 1; j < dashboard.panels.length; j += 1) {
+        const a = dashboard.panels[i];
+        const b = dashboard.panels[j];
+        const pa = a.gridPos;
+        const pb = b.gridPos;
+        if (!pa || !pb) {
+          continue;
+        }
+        const overlap =
+          pa.x < pb.x + pb.w && pb.x < pa.x + pa.w && pa.y < pb.y + pb.h && pb.y < pa.y + pa.h;
+        expect(overlap).toBe(false);
+      }
+    }
+
+    // Retained panels keep their original ids so Grafana view state survives the restructure.
+    const retainedIds: Record<string, number> = {
+      "Search rate (req/s)": 1,
+      "NZB grabs (24h)": 2,
+      "Upstream error ratio (5m)": 4,
+      "Peak in-flight (5m)": 5,
+      "Search latency (p50 / p90 / p99)": 6,
+      "Upstream latency per indexer (p50 / p90)": 7,
+      "Requests by indexer and status": 8,
+      "Errors by indexer and reason": 9,
+      "Results per indexer": 10,
+      "Results share by indexer (24h)": 11,
+      "Grabs by indexer (24h)": 12,
+      "Grab rate per indexer": 13,
+      "Grab latency (p50 / p90 / p99)": 14,
+      "Errors table (24h)": 16,
+      "API quota used (%)": 18,
+      "NZB quota used (%)": 19,
+      "Quota exhausted": 20,
+      "Quota store up": 21,
+      "Resets at": 22,
+      "Quota limits": 23,
+    };
+    for (const [title, id] of Object.entries(retainedIds)) {
+      expect(dashboard.panels.find((panel) => panel.title === title)?.id).toBe(id);
+    }
+    expect(rows.find((row) => row.title === "Quotas")?.id).toBe(17);
+    expect(rows.find((row) => row.title === "Overview")?.id).toBeGreaterThanOrEqual(100);
+
+    const newPanelIds = [
+      "Searches (24h)",
+      "Upstream requests by indexer",
+      "Peak upstream concurrency (5m)",
+      "Store errors",
+    ];
+    for (const title of newPanelIds) {
+      expect(dashboard.panels.find((panel) => panel.title === title)?.id).toBeGreaterThanOrEqual(
+        100,
+      );
+    }
   });
 
   test("every panel query references only metrics defined in src/metrics.ts", () => {
@@ -217,6 +387,7 @@ describe("Grafana dashboard", () => {
       "aggregator_indexer_quota_exhausted",
       "aggregator_indexer_quota_resets_at_seconds",
       "aggregator_quota_store_up",
+      "aggregator_quota_store_errors_total",
     ];
     for (const metric of requiredMetrics) {
       expect(allExprs).toContain(metric);
@@ -266,24 +437,44 @@ describe("Grafana dashboard", () => {
     const errorRatioExpr = errorRatio?.targets?.[0]?.expr ?? "";
     expect(errorRatioExpr).toContain("clamp_min(");
     expect(errorRatioExpr).toContain("[5m]");
+    expect(errorRatio?.fieldConfig?.defaults?.unit).toBe("percentunit");
+    expect(errorRatio?.fieldConfig?.defaults?.thresholds?.steps?.map((step) => step.value)).toEqual(
+      [null, 0.02, 0.1],
+    );
   });
 
-  test("active upstream request panels show five-minute peaks", () => {
+  test("active upstream request panels show five-minute peaks including the concurrency bar chart", () => {
     const peakStat = dashboard.panels.find((panel) => panel.title === "Peak in-flight (5m)");
     expect(peakStat?.type).toBe("stat");
     expect(peakStat?.targets?.[0]?.expr).toBe(
       'sum(max_over_time(aggregator_active_upstream_requests{instance=~"$instance", indexer=~"$indexer"}[5m]))',
     );
 
-    const perIndexer = dashboard.panels.find(
+    const oldTimeseries = dashboard.panels.find(
       (panel) => panel.title === "Peak in-flight upstream requests per indexer (5m)",
     );
-    expect(perIndexer?.type).toBe("timeseries");
-    expect(perIndexer?.targets?.[0]?.expr).toBe(
+    expect(oldTimeseries).toBeUndefined();
+
+    const concurrency = dashboard.panels.find(
+      (panel) => panel.title === "Peak upstream concurrency (5m)",
+    );
+    expect(concurrency?.type).toBe("barchart");
+    expect(concurrency?.id).toBeGreaterThanOrEqual(100);
+    expect(concurrency?.targets?.[0]?.expr).toBe(
       'sum by (indexer) (max_over_time(aggregator_active_upstream_requests{instance=~"$instance", indexer=~"$indexer"}[5m]))',
     );
+    expect(concurrency?.targets?.[0]?.instant).toBe(true);
+    expect(concurrency?.targets?.[0]?.format).toBe("table");
+    expect(concurrency?.options?.xField).toBe("indexer");
+    expect(concurrency?.options?.orientation).toBe("horizontal");
+    expect(concurrency?.options?.showValue).toBe("auto");
+    expect(concurrency?.options?.barWidth).toBe(0.7);
+    expect(concurrency?.options?.groupWidth).toBe(0.7);
+    expect(concurrency?.fieldConfig?.defaults?.unit).toBe("short");
+    expect(concurrency?.fieldConfig?.defaults?.min).toBe(0);
+    expect(concurrency?.fieldConfig?.defaults?.decimals).toBe(0);
 
-    for (const panel of [peakStat, perIndexer]) {
+    for (const panel of [peakStat, concurrency]) {
       const description = panel?.description ?? "";
       expect(description.toLowerCase()).toContain("instantaneous");
       expect(description).toContain("max_over_time");
@@ -291,8 +482,113 @@ describe("Grafana dashboard", () => {
     }
   });
 
+  test("status, quota and health panels use semantic colors, units and mappings", () => {
+    const statusPanel = dashboard.panels.find(
+      (panel) => panel.title === "Requests by indexer and status",
+    );
+    expect(statusPanel?.type).toBe("timeseries");
+    expect(statusPanel?.fieldConfig?.defaults?.custom?.drawStyle).toBe("bars");
+    expect(statusPanel?.fieldConfig?.defaults?.custom?.stacking?.mode).toBe("normal");
+    expect(statusPanel?.fieldConfig?.defaults?.unit).toBe("reqps");
+    const overrides = statusPanel?.fieldConfig?.overrides ?? [];
+    const expectOverride = (pattern: string, color: string) => {
+      const override = overrides.find(
+        (entry) => entry.matcher?.id === "byRegexp" && entry.matcher.options === pattern,
+      );
+      expect(override).toBeDefined();
+      expect(override?.properties?.[0]?.id).toBe("color");
+      const colorValue = override?.properties?.[0]?.value as
+        | { mode?: string; fixedColor?: string }
+        | undefined;
+      expect(colorValue?.mode).toBe("fixed");
+      expect(colorValue?.fixedColor).toBe(color);
+    };
+    expectOverride("/success/", semanticColors.green);
+    expectOverride("/error/", semanticColors.red);
+    expectOverride("/timeout/", semanticColors.yellow);
+
+    const storeErrors = dashboard.panels.find((panel) => panel.title === "Store errors");
+    expect(storeErrors?.type).toBe("timeseries");
+    expect(storeErrors?.targets?.[0]?.expr).toBe(
+      'sum by (op) (rate(aggregator_quota_store_errors_total{instance=~"$instance"}[5m]))',
+    );
+    expect(storeErrors?.fieldConfig?.defaults?.unit).toBe("reqps");
+
+    const storeUp = dashboard.panels.find((panel) => panel.title === "Quota store up");
+    const storeUpMapping = storeUp?.fieldConfig?.defaults?.mappings?.[0]?.options;
+    expect(storeUpMapping?.["1"]?.text).toBe("UP");
+    expect(storeUpMapping?.["0"]?.text).toBe("DOWN");
+    expect(storeUp?.fieldConfig?.defaults?.thresholds?.steps?.at(-1)?.color).toBe(
+      semanticColors.green,
+    );
+
+    const exhausted = dashboard.panels.find((panel) => panel.title === "Quota exhausted");
+    expect(exhausted?.targets?.[0]?.expr).toContain("aggregator_indexer_quota_exhausted");
+    expect(exhausted?.targets?.[0]?.expr).toContain("== 1");
+    expect(exhausted?.targets?.[0]?.instant).toBe(true);
+
+    const resets = dashboard.panels.find((panel) => panel.title === "Resets at");
+    expect(resets?.type).toBe("table");
+    expect(resets?.fieldConfig?.defaults?.unit).toBe("short");
+    expect(resets?.targets?.[0]?.expr).toContain("aggregator_indexer_quota_resets_at_seconds");
+    expect(resets?.targets?.[0]?.expr).toContain("1000 *");
+    expect(resets?.targets?.[0]?.instant).toBe(true);
+    const resetsUnitOverride = resets?.fieldConfig?.overrides?.find(
+      (entry) => entry.matcher?.id === "byName" && entry.matcher.options === "Resets at",
+    );
+    expect(resetsUnitOverride?.properties?.[0]?.id).toBe("unit");
+    expect(resetsUnitOverride?.properties?.[0]?.value).toBe("dateTimeAsIso");
+  });
+
+  test("search duration histogram fills the Search section with a heatmap", () => {
+    const histogram = dashboard.panels.find((panel) => panel.title === "Search duration histogram");
+    expect(histogram?.type).toBe("heatmap");
+    expect(histogram?.id).toBeGreaterThanOrEqual(100);
+    expect(histogram?.targets?.[0]?.expr).toBe(
+      'sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~"$instance"}[5m]))',
+    );
+    expect(histogram?.targets?.[0]?.format).toBe("heatmap");
+    expect(histogram?.fieldConfig?.defaults?.unit).toBe("short");
+  });
+
+  test("polish: stat panels, legends, tooltips and thresholds follow the dashboard style", () => {
+    for (const panel of nonRowPanels()) {
+      const defaults = panel.fieldConfig?.defaults;
+      expect(defaults?.min).toBe(0);
+      expect(defaults?.thresholds?.mode).toBe("absolute");
+      expect(defaults?.thresholds?.steps?.length ?? 0).toBeGreaterThan(0);
+      if (panel.type === "stat") {
+        expect(panel.options?.graphMode).toBe("area");
+        expect(panel.options?.orientation).toBe("auto");
+        expect(panel.options?.textMode).toBe("auto");
+        expect(panel.options?.reduceOptions?.calcs).toEqual(["lastNotNull"]);
+        expect(panel.options?.reduceOptions?.values).toBe(false);
+      }
+      if (panel.type === "timeseries" || panel.type === "barchart") {
+        expect(panel.options?.tooltip).toEqual({ mode: "multi", sort: "desc" });
+      }
+      if (panel.type === "timeseries") {
+        const showLegend = panel.title !== "Search rate (req/s)";
+        expect(panel.options?.legend?.showLegend).toBe(showLegend);
+        expect(panel.options?.legend?.placement).toBe("bottom");
+      }
+    }
+
+    for (const title of ["API quota used (%)", "NZB quota used (%)"]) {
+      const panel = dashboard.panels.find((entry) => entry.title === title);
+      expect(panel?.type).toBe("bargauge");
+      expect(panel?.fieldConfig?.defaults?.unit).toBe("percentunit");
+      expect(panel?.fieldConfig?.defaults?.max).toBe(1);
+      expect(panel?.fieldConfig?.defaults?.thresholds?.steps?.map((step) => step.value)).toEqual([
+        null,
+        0.7,
+        0.9,
+      ]);
+    }
+  });
+
   test("unlimited quota targets are excluded from percentage panels and shown as unlimited in the limits table", () => {
-    for (const title of ["API quota used %", "NZB quota used %"]) {
+    for (const title of ["API quota used (%)", "NZB quota used (%)"]) {
       const panel = dashboard.panels.find((entry) => entry.title === title);
       expect(panel).toBeDefined();
       const expr = panel?.targets?.[0]?.expr ?? "";
@@ -301,6 +597,7 @@ describe("Grafana dashboard", () => {
       expect(expr).toContain("and on(instance, indexer, unit)");
       expect(expr).toContain("< Inf");
       expect(expr).toContain("clamp_min(");
+      expect(expr).not.toContain("100 *");
     }
 
     const limits = dashboard.panels.find((panel) => panel.title === "Quota limits");
