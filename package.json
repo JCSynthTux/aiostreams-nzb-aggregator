@@ -1,6 +1,6 @@
 {
   "name": "aiostreams-nzb-aggregator",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "type": "module",
   "description": "Stateless Newznab-compatible NZB indexer aggregator",

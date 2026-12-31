@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.10.1] - 2026-12-31
+
+### Fixed
+
+- **observability:** guard latency quantiles against NaN and show peak upstream concurrency ([87b3f2c](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/87b3f2cd1bf341bca91606a30021ed9fd84dd94a))
+- **metrics:** refine default histogram buckets and metric semantics ([16915b6](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/16915b648fe6a3e02ff2fa6dd64ba935a332daef))
+
 ## [0.10.0] - 2026-12-31
 
 ### Added
