@@ -11,6 +11,7 @@ import {
   NEWZNAB_CATEGORY_NAMES,
   type ParsedItem,
   parseUpstreamRss,
+  parseUpstreamRssWithMeta,
   rssXml,
   stripIllegalXmlChars,
   xmlEscape,
@@ -360,6 +361,46 @@ test("single-item feed yields one parsed item", () => {
 test("empty feed yields zero items", () => {
   expect(parseUpstreamRss("<rss><channel></channel></rss>")).toEqual([]);
   expect(parseUpstreamRss("<rss><channel><title>T</title></channel></rss>")).toEqual([]);
+});
+
+test("parseUpstreamRssWithMeta reads newznab response offset and total", () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <title>Alpha</title>
+    <item>
+      <title>Paged.Item</title>
+      <guid>g1</guid>
+      <enclosure url="https://alpha.example/nzb/1" type="application/x-nzb"/>
+    </item>
+    <newznab:response offset="100" total="250"/>
+  </channel>
+</rss>`;
+  const parsed = parseUpstreamRssWithMeta(xml);
+  expect(parsed.items).toHaveLength(1);
+  expect(parsed.items[0].title).toBe("Paged.Item");
+  expect(parsed.offset).toBe(100);
+  expect(parsed.total).toBe(250);
+  expect(parseUpstreamRss(xml)).toEqual(parsed.items);
+
+  expect(parseUpstreamRssWithMeta("<rss><channel><title>T</title></channel></rss>")).toEqual({
+    items: [],
+  });
+  expect(
+    parseUpstreamRssWithMeta(
+      '<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><newznab:response offset="0" total="0"/></channel></rss>',
+    ),
+  ).toEqual({ items: [], offset: 0, total: 0 });
+  expect(
+    parseUpstreamRssWithMeta(
+      '<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><newznab:response offset="-1" total="abc"/></channel></rss>',
+    ),
+  ).toEqual({ items: [] });
+  expect(
+    parseUpstreamRssWithMeta(
+      '<rss version="2.0"><channel><response offset="5" total="9"/></channel></rss>',
+    ),
+  ).toEqual({ items: [], offset: 5, total: 9 });
 });
 
 test("parseUpstreamRss tolerates a BOM and leading whitespace before the XML declaration", () => {

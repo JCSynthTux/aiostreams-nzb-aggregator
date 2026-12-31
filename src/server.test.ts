@@ -145,6 +145,8 @@ function makeConfig(options: ConfigOptions = {}): RuntimeConfig {
     aggregator: {
       searchTimeoutMs: 1000,
       maxResults: 1000,
+      maxUpstreamPages: 2,
+      pagingBudgetMs: 2500,
       grabLinkTtlHours: 24,
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
@@ -853,7 +855,7 @@ test("request logging includes required JSON fields, redacts paths/headers/secre
     expect(searchLog?.items).toBe(0);
     expect(searchLog?.total).toBe(0);
     expect(searchLog?.indexers).toEqual({
-      alpha: { status: "error", reason: "http_status" },
+      alpha: { status: "error", reason: "http_status", pages: 0 },
     });
 
     const failureLog = lines.find(
@@ -1140,5 +1142,83 @@ test("entrypoint exits non-zero before listening on invalid PORT or invalid conf
     }
   } finally {
     files.cleanup();
+  }
+});
+
+test("caps limits max reflects achievable enabled paging depth", async () => {
+  const indexers = [
+    makeIndexer("https://alpha.example", { name: "alpha", maxUpstreamLimit: 100 }),
+    makeIndexer("https://beta.example", { name: "beta", maxUpstreamLimit: 100 }),
+    makeIndexer("https://gamma.example", { name: "gamma", maxUpstreamLimit: 100 }),
+    makeIndexer("https://delta.example", {
+      name: "delta",
+      maxUpstreamLimit: 100,
+      enabled: false,
+    }),
+  ];
+  const harness = createHarness(
+    makeConfig({ aggregator: { maxResults: 1000, maxUpstreamPages: 2 }, indexers }),
+  );
+  const response = await harness.app.request(`/api?t=caps&apikey=${CLIENT_KEY}`);
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  expect(body).toContain('<limits max="600" default="100"/>');
+  expect(body).toContain('<subcat id="2070" name="Movies/DVD"/>');
+  expect(body).toContain('<subcat id="5010" name="TV/WEB-DL"/>');
+  expect(body).toContain('<subcat id="5020" name="TV/Foreign"/>');
+});
+
+test("request log marks partial paging with pages and upstreamTotal", async () => {
+  const total = 200;
+  const upstream = startFakeUpstream((_request, url) => {
+    if (url.pathname !== "/api") {
+      return new Response("not found", { status: 404 });
+    }
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    const limit = Number(url.searchParams.get("limit") ?? "100");
+    const count = Math.max(0, Math.min(limit, total - offset));
+    const items: FeedItem[] = Array.from({ length: count }, (_, index) => {
+      const absoluteIndex = offset + index;
+      return {
+        title: `Partial.Item.${absoluteIndex}`,
+        guid: `partial-guid-${absoluteIndex}`,
+        size: String(1000 + absoluteIndex),
+        enclosureUrl: `${url.origin}/nzb/partial-${absoluteIndex}`,
+      };
+    });
+    return new Response(
+      rssFeed(items, url.origin).replace(
+        "</channel>",
+        `<newznab:response offset="${offset}" total="${total}"/></channel>`,
+      ),
+      { status: 200, headers: { "Content-Type": "application/xml" } },
+    );
+  });
+  try {
+    const config = makeConfig({
+      aggregator: { maxResults: 1000, maxUpstreamPages: 1 },
+      indexers: [makeIndexer(upstream.origin, { maxUpstreamLimit: 100 })],
+    });
+    const harness = createHarness(config, { level: "info" });
+    const response = await harness.app.request(`/api?t=tvsearch&limit=1000&apikey=${CLIENT_KEY}`);
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain('<newznab:response offset="0" total="200"/>');
+    const searchLog = parseJsonLines(harness.logs()).find(
+      (line) => line.msg === "request" && String(line.path).includes("limit=1000"),
+    );
+    expect(searchLog?.items).toBe(100);
+    expect(searchLog?.total).toBe(200);
+    expect(searchLog?.indexers).toEqual({
+      alpha: {
+        status: "success",
+        items: 100,
+        pages: 1,
+        upstreamTotal: 200,
+        partial: true,
+      },
+    });
+  } finally {
+    await upstream.stop();
   }
 });

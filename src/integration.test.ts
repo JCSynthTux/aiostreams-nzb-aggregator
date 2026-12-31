@@ -27,7 +27,11 @@ interface FeedItem {
   attrs?: Array<{ name: string; value: string }>;
 }
 
-function rssFeed(items: FeedItem[], baseUrl: string): string {
+function rssFeed(
+  items: FeedItem[],
+  baseUrl: string,
+  response?: { offset: number; total: number },
+): string {
   const rendered = items
     .map((item, index) => {
       const parts: string[] = [`<title>${xmlEscape(item.title)}</title>`];
@@ -57,7 +61,11 @@ function rssFeed(items: FeedItem[], baseUrl: string): string {
       return `<item>${parts.join("")}</item>`;
     })
     .join("");
-  return `${XML_DECLARATION}<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><title>Upstream</title>${rendered}</channel></rss>`;
+  const responseXml =
+    response === undefined
+      ? ""
+      : `<newznab:response offset="${response.offset}" total="${response.total}"/>`;
+  return `${XML_DECLARATION}<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><title>Upstream</title>${rendered}${responseXml}</channel></rss>`;
 }
 
 interface RecordedRequest {
@@ -120,6 +128,10 @@ function createHarness(
     logTitles?: boolean;
     dedupAcrossIndexers?: boolean;
     languageInference?: RuntimeConfig["aggregator"]["languageInference"];
+    maxResults?: number;
+    maxUpstreamLimit?: number;
+    maxUpstreamPages?: number;
+    pagingBudgetMs?: number;
   } = {},
 ): Harness {
   const alpha = startFakeUpstream();
@@ -136,7 +148,7 @@ function createHarness(
     catMode: "passthrough",
     catMap: undefined,
     grabHosts: [],
-    maxUpstreamLimit: 500,
+    maxUpstreamLimit: options.maxUpstreamLimit ?? 500,
     apiKey: ALPHA_KEY,
   };
   const betaIndexer: ResolvedIndexer = {
@@ -151,14 +163,16 @@ function createHarness(
     catMode: "passthrough",
     catMap: undefined,
     grabHosts: [],
-    maxUpstreamLimit: 500,
+    maxUpstreamLimit: options.maxUpstreamLimit ?? 500,
     apiKey: BETA_KEY,
   };
   const config: RuntimeConfig = {
     server: { port: 8080, publicBaseUrl: "https://agg.example.com", name: "Test Aggregator" },
     aggregator: {
       searchTimeoutMs: 2000,
-      maxResults: 500,
+      maxResults: options.maxResults ?? 500,
+      maxUpstreamPages: options.maxUpstreamPages ?? 2,
+      pagingBudgetMs: options.pagingBudgetMs ?? 2500,
       grabLinkTtlHours: 24,
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
@@ -1423,6 +1437,113 @@ test("disabled language inference emits no attrs and no provenance even with mar
     expect(xml).not.toContain('name="language"');
     expect(xml).not.toContain('name="subs"');
     expect(xml).not.toContain('name="aggregatorLanguage');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("fresh process metrics expose pre-registered zero series for configured indexers", async () => {
+  const harness = createHarness();
+  try {
+    const body = await (await harness.app.request("/metrics")).text();
+    expect(body).toContain('aggregator_search_duration_seconds_bucket{le="0.1"} 0');
+    expect(body).toContain("aggregator_search_duration_seconds_count 0");
+    expect(body).toContain(
+      'aggregator_indexer_request_duration_seconds_bucket{indexer="alpha",le="0.5"} 0',
+    );
+    expect(body).toContain(
+      'aggregator_indexer_request_duration_seconds_bucket{indexer="beta",le="+Inf"} 0',
+    );
+    expect(body).toContain('aggregator_indexer_requests_total{indexer="alpha",status="success"} 0');
+    expect(body).toContain('aggregator_indexer_requests_total{indexer="beta",status="timeout"} 0');
+    expect(body).toContain('aggregator_indexer_errors_total{indexer="alpha",reason="network"} 0');
+    expect(body).toContain('aggregator_search_results_total{indexer="beta"} 0');
+    expect(body).toContain('aggregator_grabs_total{indexer="alpha"} 0');
+    expect(body).toContain('aggregator_grab_duration_seconds_count{indexer="beta"} 0');
+    expect(body).toContain('aggregator_active_upstream_requests{indexer="alpha"} 0');
+    expect(harness.alpha.requests).toHaveLength(0);
+    expect(harness.beta.requests).toHaveLength(0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("paging returns 150 results across two upstream pages with total 150", async () => {
+  const total = 150;
+  const harness = createHarness({
+    logLevel: "info",
+    maxResults: 1000,
+    maxUpstreamLimit: 100,
+    maxUpstreamPages: 2,
+  });
+  try {
+    harness.alpha.setHandler((_request, url) => {
+      if (url.pathname !== "/api") {
+        return new Response("not found", { status: 404 });
+      }
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const limit = Number(url.searchParams.get("limit") ?? "100");
+      const count = Math.max(0, Math.min(limit, total - offset));
+      const items: FeedItem[] = Array.from({ length: count }, (_, index) => {
+        const absoluteIndex = offset + index;
+        return {
+          title: `Paged.Release.${absoluteIndex}`,
+          guid: `paged-guid-${absoluteIndex}`,
+          pubDate: new Date(Date.UTC(2024, 0, 1) + absoluteIndex * 1000).toUTCString(),
+          size: String(1000 + absoluteIndex),
+          enclosureUrl: `${url.origin}/nzb/paged-${absoluteIndex}`,
+        };
+      });
+      return new Response(rssFeed(items, url.origin, { offset, total }), {
+        status: 200,
+        headers: { "Content-Type": "application/xml" },
+      });
+    });
+    harness.beta.setHandler((_request, url) => {
+      if (url.pathname !== "/api") {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response(rssFeed([], url.origin, { offset: 0, total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/xml" },
+      });
+    });
+
+    const response = await harness.app.request(
+      searchPath({ t: "tvsearch", tvdbid: "12345", season: "1", limit: "1000" }),
+    );
+    expect(response.status).toBe(200);
+    const parsed = parseRss(await response.text());
+    expect(parsed.items).toHaveLength(150);
+    expect(parsed.response["@_offset"]).toBe("0");
+    expect(parsed.response["@_total"]).toBe("150");
+
+    expect(harness.alpha.requests.map((entry) => entry.url.searchParams.get("offset"))).toEqual([
+      "0",
+      "100",
+    ]);
+    expect(harness.alpha.requests.map((entry) => entry.url.searchParams.get("limit"))).toEqual([
+      "100",
+      "100",
+    ]);
+    expect(harness.beta.requests).toHaveLength(1);
+
+    const searchLog = parseJsonLines(harness.logs()).find(
+      (line) =>
+        line.msg === "request" && typeof line.path === "string" && line.path.includes("limit=1000"),
+    );
+    expect(searchLog?.items).toBe(150);
+    expect(searchLog?.total).toBe(150);
+    expect(searchLog?.indexers).toEqual({
+      alpha: { status: "success", items: 150, pages: 2, upstreamTotal: 150 },
+      beta: { status: "success", items: 0, pages: 1, upstreamTotal: 0 },
+    });
+
+    const metricsBody = await (await harness.app.request("/metrics")).text();
+    expect(metricsBody).toContain(
+      'aggregator_indexer_requests_total{indexer="alpha",status="success"} 2',
+    );
+    expect(metricsBody).toContain('aggregator_search_results_total{indexer="alpha"} 150');
   } finally {
     await harness.cleanup();
   }

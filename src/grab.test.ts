@@ -60,6 +60,8 @@ function makeConfig(
     aggregator: {
       searchTimeoutMs: 2000,
       maxResults: 1000,
+      maxUpstreamPages: 2,
+      pagingBudgetMs: 2500,
       grabLinkTtlHours: 24,
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: "2000,5000",

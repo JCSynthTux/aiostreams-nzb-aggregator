@@ -402,7 +402,43 @@ function parseAttrs(value: unknown): ParsedAttr[] {
   return attrs;
 }
 
-export function parseUpstreamRss(xmlText: string): ParsedItem[] {
+export interface ParsedUpstreamRss {
+  items: ParsedItem[];
+  /** Upstream `<newznab:response total>` when present and a non-negative integer. */
+  total?: number;
+  /** Upstream `<newznab:response offset>` when present and a non-negative integer. */
+  offset?: number;
+}
+
+function parseNonNegativeIntegerAttr(value: unknown, key: string): number | undefined {
+  const raw = attrOfRecord(value, key);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/u.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function findResponseElement(channel: Record<string, unknown>): unknown {
+  if (channel["newznab:response"] !== undefined) {
+    return channel["newznab:response"];
+  }
+  if (channel.response !== undefined) {
+    return channel.response;
+  }
+  for (const [key, value] of Object.entries(channel)) {
+    if (key.endsWith(":response")) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+export function parseUpstreamRssWithMeta(xmlText: string): ParsedUpstreamRss {
   if (typeof xmlText !== "string" || xmlText.trim().length === 0) {
     throw new InvalidResponseError("Empty upstream XML response", { code: "empty_response" });
   }
@@ -449,7 +485,7 @@ export function parseUpstreamRss(xmlText: string): ParsedItem[] {
   }
   const channel = rss.channel;
   if (channel === "" || channel === null || channel === undefined) {
-    return [];
+    return { items: [] };
   }
   if (!isRecord(channel)) {
     throw new InvalidResponseError("Upstream RSS channel is malformed", {
@@ -478,7 +514,26 @@ export function parseUpstreamRss(xmlText: string): ParsedItem[] {
     items.push(item);
   }
 
-  return items;
+  let response = findResponseElement(channel);
+  if (Array.isArray(response)) {
+    response = response[0];
+  }
+  const result: ParsedUpstreamRss = { items };
+  if (isRecord(response)) {
+    const total = parseNonNegativeIntegerAttr(response, "@_total");
+    const offset = parseNonNegativeIntegerAttr(response, "@_offset");
+    if (total !== undefined) {
+      result.total = total;
+    }
+    if (offset !== undefined) {
+      result.offset = offset;
+    }
+  }
+  return result;
+}
+
+export function parseUpstreamRss(xmlText: string): ParsedItem[] {
+  return parseUpstreamRssWithMeta(xmlText).items;
 }
 
 function parseSizeBytes(raw: string | undefined): number | undefined {

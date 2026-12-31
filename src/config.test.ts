@@ -102,6 +102,8 @@ test("defaults are applied when optional settings are omitted", () => {
   expect(config.server.publicBaseUrl).toBeUndefined();
   expect(config.aggregator.searchTimeoutMs).toBe(10000);
   expect(config.aggregator.maxResults).toBe(1000);
+  expect(config.aggregator.maxUpstreamPages).toBe(2);
+  expect(config.aggregator.pagingBudgetMs).toBe(2500);
   expect(config.aggregator.grabLinkTtlHours).toBe(24);
   expect(config.aggregator.upstreamUserAgent).toMatch(/Mozilla\/5\.0/);
   expect(config.aggregator.proxyUrl).toBeUndefined();
@@ -369,6 +371,52 @@ test("aggregator.languageInference defaults to disabled/high and accepts enabled
     enabled: true,
     minConfidence: "medium",
   });
+});
+
+test("aggregator paging settings default and validate strictly", () => {
+  const defaultConfig = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  );
+  expect(defaultConfig.aggregator.maxUpstreamPages).toBe(2);
+  expect(defaultConfig.aggregator.pagingBudgetMs).toBe(2500);
+
+  const configured = withFixture(
+    {
+      config: baseConfig({ aggregator: { maxUpstreamPages: 3, pagingBudgetMs: 1200 } }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(configured.aggregator.maxUpstreamPages).toBe(3);
+  expect(configured.aggregator.pagingBudgetMs).toBe(1200);
+
+  for (const badPages of [0, 4, -1, 1.5, "2"]) {
+    withFixture(
+      {
+        config: baseConfig({ aggregator: { maxUpstreamPages: badPages } }),
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("maxUpstreamPages");
+      },
+    );
+  }
+  for (const badBudget of [0, -1, 1.5, "2500"]) {
+    withFixture(
+      { config: baseConfig({ aggregator: { pagingBudgetMs: badBudget } }), secrets: baseSecrets() },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("pagingBudgetMs");
+      },
+    );
+  }
 });
 
 test("invalid aggregator.languageInference fails startup naming the field without secrets", () => {

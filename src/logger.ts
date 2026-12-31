@@ -215,6 +215,12 @@ export interface IndexerOutcomeLog {
   status: "success" | "error";
   items?: number;
   reason?: string;
+  /** Upstream pages successfully fetched for this indexer in this search. */
+  pages?: number;
+  /** True when more upstream rows remained than were fetched. */
+  partial?: boolean;
+  /** Upstream `<newznab:response total>` when reported. */
+  upstreamTotal?: number;
 }
 
 /**

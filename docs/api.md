@@ -22,9 +22,9 @@ While draining after `SIGTERM`/`SIGINT`, every request except `GET /healthz` ret
 Returns the Newznab capabilities document generated locally (no upstream indexers are contacted):
 
 - `<server title="<server.name>" strapline="<server.name>" ... version="1.0"/>`
-- `<limits max="<aggregator.maxResults>" default="100"/>`
+- `<limits max="<achievable depth>" default="100"/>` where achievable depth is `min(aggregator.maxResults, Σ enabled maxUpstreamLimit × maxUpstreamPages)` (for example three enabled indexers with `maxUpstreamLimit: 100` and `maxUpstreamPages: 2` advertise `max="600"`; disabled indexers are excluded).
 - search modes: `search` (`q,year,cat`), `movie-search` (`q,imdbid,tmdbid,year,cat`), `tv-search` (`q,imdbid,tvdbid,tmdbid,season,ep,year,cat`) available; `audio-search` and `book-search` unavailable.
-- categories: movies and TV categories derived from the default category list (see [`configuration.md`](configuration.md#category-handling)).
+- categories: standard Newznab movie and TV categories from the default 22-id list (see [`configuration.md`](configuration.md#category-handling)); for example `5010` is TV/WEB-DL, `5020` is TV/Foreign, and movie `2070`/`2080`/`2090` are DVD/WEB-DL/x265.
 
 ### `GET /api?t=movie|tvsearch|search`
 
@@ -39,7 +39,7 @@ Searches all enabled upstream indexers in parallel and returns a merged, dedupli
 | `offset`                                                  | Non-negative integer, default `0`. If `offset >= maxResults`, no upstream call is made and an empty page is returned.                                         |
 | `extended`                                                | Accepted but ignored: the aggregator always sends `extended=1` upstream.                                                                                      |
 
-Malformed, negative, or non-integer `limit`/`offset` returns HTTP 400 with code 200 (`Invalid limit parameter` / `Invalid offset parameter`). Client `apikey` and all unsupported parameters are never forwarded upstream; upstream requests use `offset=0` and a widened `limit` (see [`configuration.md`](configuration.md#result-limits-and-upstream-widening)).
+Malformed, negative, or non-integer `limit`/`offset` returns HTTP 400 with code 200 (`Invalid limit parameter` / `Invalid offset parameter`). Client `apikey` and all unsupported parameters are never forwarded upstream; upstream page 1 uses `offset=0` and a widened `limit`, and up to `maxUpstreamPages` sequential pages may follow within `pagingBudgetMs` (see [`configuration.md`](configuration.md#result-limits-and-upstream-widening)).
 
 Success returns HTTP 200, `Content-Type: application/xml; charset=utf-8`, RSS 2.0 with the Newznab namespace:
 
@@ -71,7 +71,7 @@ Item details:
 - `guid` is the upstream GUID, or the cleaned upstream enclosure URL if no GUID was supplied; `isPermaLink="true"` only when it is an absolute `http`/`https` URL.
 - `<enclosure>` `url` always points at the aggregator's `/api?t=get` with a signed `guid` and the caller's URI-encoded `apikey`, never at an upstream host; `type` always contains `nzb` (default `application/x-nzb`); `length` is the upstream enclosure length or `size`.
 - Upstream `newznab:attr` entries are preserved (any upstream `sourceIndexerName` is replaced) and `sourceIndexerName` is always appended with the configured indexer name.
-- `<newznab:response offset="..." total="..."/>` is a child of `<channel>`; `offset` is the requested offset and `total` is the merged deduplicated count before slicing (a lower bound that can vary across pages).
+- `<newznab:response offset="..." total="..."/>` is a child of `<channel>`; `offset` is the requested offset and `total` is `mergedUniqueCount + remainingUpstream`, where `remainingUpstream` sums `max(0, upstreamTotal − fetchedRows)` over indexers that reported `<newznab:response total>`. Fully fetched results give the merged deduplicated count; when paging was cut short (pages cap, time budget, or a later-page error) `total` is an upper-bound estimate of the unfetched upstream remainder (cross-indexer duplicates in that remainder are not deduplicated). `total` can exceed `maxResults`.
 - XML-illegal control characters are stripped; empty results yield valid RSS with zero items and `total="0"`. Indexer failures never change the HTTP 200 status — failed indexers are simply omitted.
 
 ### `GET /api?t=get&guid=<token>`

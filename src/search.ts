@@ -7,8 +7,8 @@ import {
   InvalidResponseError,
   type MappedItem,
   mapItemWithOutcome,
-  type ParsedItem,
-  parseUpstreamRss,
+  type ParsedUpstreamRss,
+  parseUpstreamRssWithMeta,
 } from "./newznab";
 import { RedirectError, type UpstreamClient, UpstreamError } from "./upstream-client";
 
@@ -42,6 +42,12 @@ export interface IndexerOutcome {
   status: "success" | "error";
   items: number;
   reason?: UpstreamErrorReason;
+  /** Upstream pages successfully fetched for this indexer in this search. */
+  fetchedPages: number;
+  /** Upstream `<newznab:response total>` when the indexer reported one. */
+  upstreamTotal?: number;
+  /** True when more upstream rows remained than were fetched (pages cap, budget, or later-page error). */
+  partial?: boolean;
 }
 
 export interface SearchResult {
@@ -84,6 +90,7 @@ export interface BuildUpstreamQueryOptions {
   maxResults: number;
   defaultCats: string;
   upstreamLimit?: number;
+  offset?: number;
 }
 
 const FORWARDED_PARAMETERS = ["q", "imdbid", "tmdbid", "tvdbid", "season", "ep", "year"] as const;
@@ -180,7 +187,7 @@ export function buildUpstreamQuery(
 
   query.set("extended", "1");
   query.set("limit", String(upstreamLimit));
-  query.set("offset", "0");
+  query.set("offset", String(options.offset ?? 0));
   return query;
 }
 
@@ -536,26 +543,46 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
       }
 
       const enabledIndexers = config.indexers.filter((indexer) => indexer.enabled);
+      const maxUpstreamPages = config.aggregator.maxUpstreamPages;
+      const pagingDeadline = startedAt + config.aggregator.pagingBudgetMs;
+      const windowEnd = pagination.offset + pagination.limit;
 
-      interface IndexerQueryResult {
+      type PageResult =
+        | {
+            ok: true;
+            items: MappedItem[];
+            rawCount: number;
+            total?: number;
+            offset?: number;
+          }
+        | { ok: false; reason: UpstreamErrorReason };
+
+      interface IndexerPagingState {
+        indexer: ResolvedIndexer;
+        pageLimit: number;
+        nextOffset: number;
+        pages: number;
+        rawFetched: number;
         items: MappedItem[];
-        outcome: IndexerOutcome;
+        upstreamTotal?: number;
+        status: "success" | "error";
+        reason?: UpstreamErrorReason;
+        moreUpstream: boolean;
+        blocked: boolean;
       }
 
-      const queryIndexer = async (indexer: ResolvedIndexer): Promise<IndexerQueryResult> => {
-        const failure = (reason: UpstreamErrorReason): IndexerQueryResult => ({
-          items: [],
-          outcome: { indexer: indexer.name, status: "error", items: 0, reason },
-        });
-        const success = (items: MappedItem[]): IndexerQueryResult => ({
-          items,
-          outcome: { indexer: indexer.name, status: "success", items: items.length },
-        });
-        const indexerStartedAt = nowMs();
+      const fetchPage = async (
+        indexer: ResolvedIndexer,
+        pageOffset: number,
+        pageLimit: number,
+        timeoutMs: number,
+      ): Promise<PageResult> => {
+        const failure = (reason: UpstreamErrorReason): PageResult => ({ ok: false, reason });
+        const pageStartedAt = nowMs();
         let responseStatus: number | null = null;
         let responseContentType: string | null = null;
         let responseBodyBytes = 0;
-        const elapsedMs = (): number => Math.max(0, nowMs() - indexerStartedAt);
+        const elapsedMs = (): number => Math.max(0, nowMs() - pageStartedAt);
         const responseFields = () => ({
           status: responseStatus,
           contentType: responseContentType,
@@ -590,10 +617,8 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
           url = buildUpstreamUrl(params, indexer, {
             maxResults: config.aggregator.maxResults,
             defaultCats: config.aggregator.defaultCats,
-            upstreamLimit: Math.min(
-              pagination.upstreamLimit,
-              indexer.maxUpstreamLimit ?? config.aggregator.maxResults,
-            ),
+            upstreamLimit: pageLimit,
+            offset: pageOffset,
           });
         } catch {
           logger.warn("upstream query build failed", {
@@ -606,7 +631,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
         try {
           const { response } = await upstream.followRedirectsSafe(url, indexer, {
             max: 3,
-            timeoutMs: indexer.timeoutMs,
+            timeoutMs,
             signal: ctx.signal,
           });
           responseStatus = response.status;
@@ -651,9 +676,9 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             }
             throw error;
           }
-          let parsed: ParsedItem[];
+          let parsedResult: ParsedUpstreamRss;
           try {
-            parsed = parseUpstreamRss(xmlText);
+            parsedResult = parseUpstreamRssWithMeta(xmlText);
           } catch (error) {
             if (error instanceof InvalidResponseError) {
               logInvalidResponse(error, xmlText);
@@ -669,6 +694,7 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             return failure("invalid_response");
           }
 
+          const parsed = parsedResult.items;
           metrics.searchResultsTotal.inc(indexer.name, parsed.length);
 
           const mapped: MappedItem[] = [];
@@ -721,7 +747,13 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
               dropped,
             });
           }
-          return success(mapped);
+          return {
+            ok: true,
+            items: mapped,
+            rawCount: parsed.length,
+            ...(parsedResult.total !== undefined ? { total: parsedResult.total } : {}),
+            ...(parsedResult.offset !== undefined ? { offset: parsedResult.offset } : {}),
+          };
         } catch (error) {
           let failureReason: UpstreamErrorReason;
           if (error instanceof RedirectError) {
@@ -767,23 +799,161 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
         }
       };
 
-      const indexerResults = await Promise.all(
-        enabledIndexers.map((indexer) => queryIndexer(indexer)),
+      const pageHasMore = (
+        rawCount: number,
+        total: number | undefined,
+        offset: number,
+        limit: number,
+      ): boolean => {
+        if (limit <= 0 || rawCount < limit) {
+          return false;
+        }
+        if (total !== undefined && offset + limit >= total) {
+          return false;
+        }
+        return true;
+      };
+
+      const states: IndexerPagingState[] = enabledIndexers.map((indexer) => ({
+        indexer,
+        pageLimit: Math.min(
+          pagination.upstreamLimit,
+          indexer.maxUpstreamLimit ?? config.aggregator.maxResults,
+        ),
+        nextOffset: 0,
+        pages: 0,
+        rawFetched: 0,
+        items: [],
+        status: "success",
+        moreUpstream: false,
+        blocked: false,
+      }));
+
+      const indexerDeadline = (indexer: ResolvedIndexer): number => startedAt + indexer.timeoutMs;
+
+      await Promise.all(
+        states.map(async (state) => {
+          const result = await fetchPage(
+            state.indexer,
+            0,
+            state.pageLimit,
+            state.indexer.timeoutMs,
+          );
+          if (!result.ok) {
+            state.status = "error";
+            state.reason = result.reason;
+            return;
+          }
+          state.pages = 1;
+          state.rawFetched = result.rawCount;
+          if (result.total !== undefined) {
+            state.upstreamTotal = result.total;
+          }
+          state.items = result.items;
+          state.nextOffset = state.pageLimit;
+          state.moreUpstream = pageHasMore(result.rawCount, result.total, 0, state.pageLimit);
+        }),
       );
+
+      const countMergedUnique = (): number => {
+        const decorated: DecoratedItem[] = [];
+        let order = 0;
+        for (const state of states) {
+          for (const item of state.items) {
+            decorated.push(decorate(item, order));
+            order += 1;
+          }
+        }
+        return deduplicateDecorated(decorated, config.aggregator.dedupAcrossIndexers).length;
+      };
+
+      let mergedUniqueCount = countMergedUnique();
+
+      const canPageMore = (state: IndexerPagingState, now: number): boolean =>
+        state.status === "success" &&
+        state.moreUpstream &&
+        !state.blocked &&
+        state.pageLimit > 0 &&
+        state.pages < maxUpstreamPages &&
+        indexerDeadline(state.indexer) - now >= 1 &&
+        pagingDeadline - now >= 1;
+
+      while (mergedUniqueCount < windowEnd) {
+        const cycleNow = nowMs();
+        const eligible = states.filter((state) => canPageMore(state, cycleNow));
+        if (eligible.length === 0) {
+          break;
+        }
+        let attempted = 0;
+        await Promise.all(
+          eligible.map(async (state) => {
+            const attemptNow = nowMs();
+            const timeoutMs = Math.floor(
+              Math.min(indexerDeadline(state.indexer) - attemptNow, pagingDeadline - attemptNow),
+            );
+            if (timeoutMs < 1) {
+              return;
+            }
+            attempted += 1;
+            const offset = state.nextOffset;
+            const limit = state.pageLimit;
+            const result = await fetchPage(state.indexer, offset, limit, timeoutMs);
+            if (!result.ok) {
+              state.blocked = true;
+              return;
+            }
+            state.pages += 1;
+            state.rawFetched += result.rawCount;
+            if (result.total !== undefined) {
+              state.upstreamTotal = result.total;
+            }
+            state.items.push(...result.items);
+            state.nextOffset = offset + limit;
+            state.moreUpstream = pageHasMore(result.rawCount, result.total, offset, limit);
+          }),
+        );
+        if (attempted === 0) {
+          break;
+        }
+        mergedUniqueCount = countMergedUnique();
+      }
+
       const merged: DecoratedItem[] = [];
       const outcomes: IndexerOutcome[] = [];
       let inputOrder = 0;
-      for (const result of indexerResults) {
-        outcomes.push(result.outcome);
-        for (const item of result.items) {
+      let remainingUpstream = 0;
+      for (const state of states) {
+        for (const item of state.items) {
           merged.push(decorate(item, inputOrder));
           inputOrder += 1;
+        }
+        if (state.status === "error") {
+          outcomes.push({
+            indexer: state.indexer.name,
+            status: "error",
+            items: 0,
+            reason: state.reason ?? "network",
+            fetchedPages: state.pages,
+          });
+          continue;
+        }
+        const partial = state.moreUpstream;
+        outcomes.push({
+          indexer: state.indexer.name,
+          status: "success",
+          items: state.items.length,
+          fetchedPages: state.pages,
+          ...(state.upstreamTotal !== undefined ? { upstreamTotal: state.upstreamTotal } : {}),
+          ...(partial ? { partial: true } : {}),
+        });
+        if (state.upstreamTotal !== undefined) {
+          remainingUpstream += Math.max(0, state.upstreamTotal - state.rawFetched);
         }
       }
 
       const deduplicated = deduplicateDecorated(merged, config.aggregator.dedupAcrossIndexers);
       const ordered = [...deduplicated].sort(compareDecoratedForOrder);
-      const total = ordered.length;
+      const total = ordered.length + remainingUpstream;
       const page = ordered.slice(pagination.offset, pagination.offset + pagination.limit);
 
       return {

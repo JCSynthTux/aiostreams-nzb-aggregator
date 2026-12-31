@@ -1,7 +1,7 @@
 import type { Authenticator } from "./auth";
 import { createAuthenticator, invalidCredentialsXml } from "./auth";
 import type { RuntimeConfig } from "./config";
-import { validateHost } from "./config";
+import { capsMaxResults, validateHost } from "./config";
 import { createGrabService, type GrabService, GrabTokenError } from "./grab";
 import type { SearchKind } from "./language";
 import type { LanguageInferenceLogSummary, Logger, RequestLogContext } from "./logger";
@@ -160,9 +160,18 @@ function summarizeOutcomes(outcomes: IndexerOutcome[]): NonNullable<RequestLogCo
   for (const outcome of outcomes) {
     summary[outcome.indexer] =
       outcome.status === "success"
-        ? { status: "success", items: outcome.items }
+        ? {
+            status: "success",
+            items: outcome.items,
+            pages: outcome.fetchedPages,
+            ...(outcome.partial ? { partial: true } : {}),
+            ...(outcome.upstreamTotal !== undefined
+              ? { upstreamTotal: outcome.upstreamTotal }
+              : {}),
+          }
         : {
             status: "error",
+            pages: outcome.fetchedPages,
             ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
           };
   }
@@ -277,7 +286,7 @@ export function createApp(deps: AppDeps): App {
     if (t === "caps") {
       const body = capsXml({
         name: config.server.name,
-        maxResults: config.aggregator.maxResults,
+        maxResults: capsMaxResults(config),
         defaultLimit: 100,
         defaultCats: config.aggregator.defaultCats,
       });

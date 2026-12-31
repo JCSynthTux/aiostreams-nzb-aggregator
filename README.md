@@ -9,6 +9,7 @@ A stateless Newznab-compatible aggregator for [AIOStreams](https://github.com/Vi
 - Newznab-compatible `GET /api` supporting `t=caps`, `t=movie`, `t=tvsearch`, `t=search`, and `t=get`.
 - Parallel fan-out to enabled upstream indexers with per-indexer timeouts and failure isolation (one failing indexer never fails the search).
 - Deduplication (normalized title + size, GUID, and URL) and deterministic ordering by `pubDate`, with `limit`/`offset` pagination over the merged set.
+- Depth-aware upstream paging: up to `maxUpstreamPages` (default 2) sequential pages per indexer within a shared `pagingBudgetMs` (default 2500 ms), quota-aware (page 1 already filling the window prevents extra pages), with honest `total` including unfetched upstream rows and `t=caps` advertising the achievable depth.
 - Per-indexer category handling: default movie/TV categories when the client omits `cat`, `catMap` remapping, or `catMode: strip`.
 - Stateless HMAC-signed, expiring grab links for NZB downloads, with origin/redirect containment (`grabHosts`) so upstream keys never leak.
 - Separate config and secrets YAML files with fail-fast startup validation and secret redaction in logs.
@@ -88,6 +89,8 @@ server:
   publicBaseUrl: https://nzb.example.com # external URL used in enclosure links
 aggregator:
   maxResults: 1000
+  maxUpstreamPages: 2
+  pagingBudgetMs: 2500
   grabLinkTtlHours: 24
 indexers:
   - name: miatrix
@@ -171,14 +174,15 @@ Releases are automatic on every push to `master`: Conventional Commits determine
 
 ## Troubleshooting
 
-| Symptom                                          | Likely cause                                            | Details                                                                |
-| ------------------------------------------------ | ------------------------------------------------------- | ---------------------------------------------------------------------- |
-| 404 on `/?t=caps`                                | AIOStreams URL missing `/api`                           | [troubleshooting](docs/troubleshooting.md#404-on-tcaps)                |
-| `invalid_response` / `upstream rejected request` | Bad upstream key, quota, or HTML error page             | [troubleshooting](docs/troubleshooting.md#upstream-rejected-request)   |
-| `droppedItems` warnings, empty results           | Indexer serves NZBs from another host                   | [troubleshooting](docs/troubleshooting.md#items-dropped-host-rejected) |
-| AIOStreams `Proxy response (503)`                | AIOStreams' own proxy not excluding the aggregator host | [troubleshooting](docs/troubleshooting.md#aiostreams-proxy-503)        |
-| Grab link expired (code 900)                     | Older than `grabLinkTtlHours` or `grabSecret` changed   | [troubleshooting](docs/troubleshooting.md#grab-token-expired)          |
-| Exit 1 at startup                                | Fail-fast config/secrets validation                     | [troubleshooting](docs/troubleshooting.md#startup-exit-1)              |
+| Symptom                                          | Likely cause                                            | Details                                                                         |
+| ------------------------------------------------ | ------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 404 on `/?t=caps`                                | AIOStreams URL missing `/api`                           | [troubleshooting](docs/troubleshooting.md#404-on-tcaps)                         |
+| `invalid_response` / `upstream rejected request` | Bad upstream key, quota, or HTML error page             | [troubleshooting](docs/troubleshooting.md#upstream-rejected-request)            |
+| `droppedItems` warnings, empty results           | Indexer serves NZBs from another host                   | [troubleshooting](docs/troubleshooting.md#items-dropped-host-rejected)          |
+| AIOStreams `Proxy response (503)`                | AIOStreams' own proxy not excluding the aggregator host | [troubleshooting](docs/troubleshooting.md#aiostreams-proxy-503)                 |
+| Grab link expired (code 900)                     | Older than `grabLinkTtlHours` or `grabSecret` changed   | [troubleshooting](docs/troubleshooting.md#grab-token-expired)                   |
+| Exit 1 at startup                                | Fail-fast config/secrets validation                     | [troubleshooting](docs/troubleshooting.md#startup-exit-1)                       |
+| Fewer results than the indexer shows             | Paging depth cap (`maxUpstreamPages`) or time budget    | [troubleshooting](docs/troubleshooting.md#fewer-results-than-the-indexer-shows) |
 
 More: [`docs/troubleshooting.md`](docs/troubleshooting.md).
 

@@ -59,6 +59,8 @@ export interface RuntimeConfig {
   aggregator: {
     searchTimeoutMs: number;
     maxResults: number;
+    maxUpstreamPages: number;
+    pagingBudgetMs: number;
     grabLinkTtlHours: number;
     upstreamUserAgent: string;
     proxyUrl?: string;
@@ -77,6 +79,21 @@ export interface RuntimeConfig {
 
 export interface ConfigWarningLogger {
   warn(msg: string, fields?: Record<string, unknown>): void;
+}
+
+/**
+ * Achievable merged depth advertised as `limits max` in `t=caps`:
+ * `min(maxResults, Σ enabled maxUpstreamLimit × maxUpstreamPages)`.
+ */
+export function capsMaxResults(config: Pick<RuntimeConfig, "aggregator" | "indexers">): number {
+  let achievable = 0;
+  for (const indexer of config.indexers) {
+    if (!indexer.enabled) {
+      continue;
+    }
+    achievable += indexer.maxUpstreamLimit * config.aggregator.maxUpstreamPages;
+  }
+  return Math.min(config.aggregator.maxResults, achievable);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -236,6 +253,8 @@ const LanguageInferenceSchema = z.object({
 const AggregatorSchema = z.object({
   searchTimeoutMs: z.number().int().positive().default(10000),
   maxResults: z.number().int().positive().default(1000),
+  maxUpstreamPages: z.number().int().min(1).max(3).default(2),
+  pagingBudgetMs: z.number().int().positive().default(2500),
   grabLinkTtlHours: z.number().positive().default(24),
   upstreamUserAgent: nonBlankString.default(DEFAULT_UPSTREAM_USER_AGENT),
   proxyUrl: proxyUrlSchema.optional(),
@@ -478,6 +497,8 @@ export function loadRuntimeConfig(
     aggregator: {
       searchTimeoutMs: config.aggregator.searchTimeoutMs,
       maxResults: config.aggregator.maxResults,
+      maxUpstreamPages: config.aggregator.maxUpstreamPages,
+      pagingBudgetMs: config.aggregator.pagingBudgetMs,
       grabLinkTtlHours: config.aggregator.grabLinkTtlHours,
       upstreamUserAgent: config.aggregator.upstreamUserAgent,
       ...(config.aggregator.proxyUrl !== undefined && config.aggregator.proxyUrl !== ""

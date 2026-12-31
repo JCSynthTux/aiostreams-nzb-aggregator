@@ -41,11 +41,27 @@ aggregator:
 
   # Maximum merged results a single search may request from upstream.
   # Must be a positive integer. Client `limit` is clamped so
-  # offset + limit <= maxResults, and upstream requests are widened to
-  # min(offset + limit, maxResults) with offset=0. Also advertised as the
-  # `max` limit in the `t=caps` document.
+  # offset + limit <= maxResults, and the upstream request window is widened
+  # to min(offset + limit, maxResults) (further capped by each indexer's
+  # maxUpstreamLimit), fetched as up to `maxUpstreamPages` sequential pages.
+  # Also caps the `limits max` advertised in `t=caps`: the achievable depth is
+  # min(maxResults, sum(enabled maxUpstreamLimit * maxUpstreamPages)).
   # Default: 1000.
   maxResults: 1000
+
+  # Maximum number of sequential upstream pages fetched per indexer for one
+  # search (after page 1, only when the page is full, upstream still reports
+  # more rows, and the requested window is not yet filled).
+  # Must be an integer from 1 to 3. 1 disables extra paging.
+  # Default: 2.
+  maxUpstreamPages: 2
+
+  # Time budget in milliseconds for upstream paging beyond the first page
+  # across the whole search, measured from the start of the search. Once it is
+  # exhausted no further upstream pages are fetched (already-fetched items are
+  # kept and the indexer outcome is marked partial).
+  # Must be a positive integer. Default: 2500.
+  pagingBudgetMs: 2500
 
   # Lifetime of signed grab (NZB download) links, in hours.
   # Must be positive (fractions are allowed). Tokens are rejected at or after
@@ -157,9 +173,10 @@ indexers:
     # hostnames (no scheme, port, or path). Default: [] (only `url` origin).
     # grabHosts:
     #   - downloads.example.net
-    # Optional cap on the upstream `limit` sent to this indexer. Must be a
-    # positive integer. Defaults to aggregator.maxResults (clamped to
-    # min(offset + limit, maxResults)). Set this to an indexer's advertised
+    # Optional per-request cap on the upstream `limit` sent to this indexer.
+    # Must be a positive integer. Defaults to aggregator.maxResults (clamped to
+    # min(offset + limit, maxResults) for page 1; each extra page requests the
+    # same limit at the next offset). Set this to an indexer's advertised
     # caps `limits max` (for example 100) when it is lower than maxResults.
     # maxUpstreamLimit: 100
   # Example 2: an AltHub-like Newznab indexer (placeholder host).

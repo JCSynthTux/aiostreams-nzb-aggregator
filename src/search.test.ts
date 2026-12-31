@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { DEFAULT_CATS, type ResolvedIndexer, type RuntimeConfig } from "./config";
+import { capsMaxResults, DEFAULT_CATS, type ResolvedIndexer, type RuntimeConfig } from "./config";
 import { createGrabService } from "./grab";
 import { createLogger, type WritableSink } from "./logger";
 import { createAggregatorMetrics, createRegistry, type MetricsRegistry } from "./metrics";
@@ -67,6 +67,34 @@ function rssFeed(items: FeedItem[], baseUrl: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><title>Upstream</title>${rendered}</channel></rss>`;
 }
 
+function rssFeedWithResponse(
+  items: FeedItem[],
+  baseUrl: string,
+  offset: number,
+  total: number,
+): string {
+  const response = `<newznab:response offset="${offset}" total="${total}"/>`;
+  return rssFeed(items, baseUrl).replace("</channel>", `${response}</channel>`);
+}
+
+function pagedFeedItems(
+  origin: string,
+  offset: number,
+  count: number,
+  prefix = "Paged.Item",
+): FeedItem[] {
+  return Array.from({ length: count }, (_, index) => {
+    const absoluteIndex = offset + index;
+    return {
+      title: `${prefix}.${absoluteIndex}`,
+      guid: `${prefix}-guid-${absoluteIndex}`,
+      size: String(1000 + absoluteIndex),
+      pubDate: "Mon, 01 Jan 2024 00:00:00 GMT",
+      enclosureUrl: `${origin}/nzb/${encodeURIComponent(prefix)}-${absoluteIndex}`,
+    };
+  });
+}
+
 function makeIndexer(url: string, overrides: Partial<ResolvedIndexer> = {}): ResolvedIndexer {
   return {
     name: "alpha",
@@ -95,6 +123,8 @@ function makeConfig(
     aggregator: {
       searchTimeoutMs: 1000,
       maxResults: 1000,
+      maxUpstreamPages: 2,
+      pagingBudgetMs: 2500,
       grabLinkTtlHours: 24,
       upstreamUserAgent: "GlobalAgent/1.0",
       defaultCats: DEFAULT_CATS,
@@ -629,7 +659,15 @@ test("HTML 200 response (Cloudflare challenge) logs sanitized diagnostics withou
       items: [],
       offset: 0,
       total: 0,
-      outcomes: [{ indexer: "alpha", status: "error", items: 0, reason: "invalid_response" }],
+      outcomes: [
+        {
+          indexer: "alpha",
+          status: "error",
+          items: 0,
+          reason: "invalid_response",
+          fetchedPages: 0,
+        },
+      ],
     });
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
@@ -725,7 +763,15 @@ test("valid RSS with zero items is a success with zero results", async () => {
       items: [],
       offset: 0,
       total: 0,
-      outcomes: [{ indexer: "alpha", status: "success", items: 0 }],
+      outcomes: [
+        {
+          indexer: "alpha",
+          status: "success",
+          items: 0,
+          fetchedPages: 1,
+          upstreamTotal: 0,
+        },
+      ],
     });
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
@@ -838,7 +884,7 @@ test("all items dropped for an unreachable enclosure host is a warn, not invalid
       items: [],
       offset: 0,
       total: 0,
-      outcomes: [{ indexer: "alpha", status: "success", items: 0 }],
+      outcomes: [{ indexer: "alpha", status: "success", items: 0, fetchedPages: 1 }],
     });
     expect(
       harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
@@ -1174,7 +1220,15 @@ test("search rejects upstream responses over the 32 MiB body cap as invalid_resp
       items: [],
       offset: 0,
       total: 0,
-      outcomes: [{ indexer: "alpha", status: "error", items: 0, reason: "invalid_response" }],
+      outcomes: [
+        {
+          indexer: "alpha",
+          status: "error",
+          items: 0,
+          reason: "invalid_response",
+          fetchedPages: 0,
+        },
+      ],
     });
     expect(connections).toBe(1);
     expect(
@@ -1210,7 +1264,15 @@ test("search rejects upstream responses over the 32 MiB body cap as invalid_resp
       items: [],
       offset: 0,
       total: 0,
-      outcomes: [{ indexer: "alpha", status: "error", items: 0, reason: "invalid_response" }],
+      outcomes: [
+        {
+          indexer: "alpha",
+          status: "error",
+          items: 0,
+          reason: "invalid_response",
+          fetchedPages: 0,
+        },
+      ],
     });
     expect(pulls).toBeLessThan(100);
     expect(
@@ -1315,9 +1377,21 @@ test("failure isolation: broken indexer omitted, malformed XML omitted, all fail
     expect(result.total).toBe(2);
     expect(result.items.map((item) => item.title).sort()).toEqual(["One", "Two"]);
     expect(result.outcomes).toEqual([
-      { indexer: "healthy", status: "success", items: 2 },
-      { indexer: "broken", status: "error", items: 0, reason: "http_status" },
-      { indexer: "garbled", status: "error", items: 0, reason: "invalid_response" },
+      { indexer: "healthy", status: "success", items: 2, fetchedPages: 1 },
+      {
+        indexer: "broken",
+        status: "error",
+        items: 0,
+        reason: "http_status",
+        fetchedPages: 0,
+      },
+      {
+        indexer: "garbled",
+        status: "error",
+        items: 0,
+        reason: "invalid_response",
+        fetchedPages: 0,
+      },
     ]);
     expect(harness.registry.get("aggregator_indexer_errors_total", ["broken", "http_status"])).toBe(
       1,
@@ -1353,8 +1427,20 @@ test("failure isolation: broken indexer omitted, malformed XML omitted, all fail
       offset: 0,
       total: 0,
       outcomes: [
-        { indexer: "broken", status: "error", items: 0, reason: "http_status" },
-        { indexer: "garbled", status: "error", items: 0, reason: "invalid_response" },
+        {
+          indexer: "broken",
+          status: "error",
+          items: 0,
+          reason: "http_status",
+          fetchedPages: 0,
+        },
+        {
+          indexer: "garbled",
+          status: "error",
+          items: 0,
+          reason: "invalid_response",
+          fetchedPages: 0,
+        },
       ],
     });
     expect(allFailHarness.registry.get("aggregator_searches_total")).toBe(1);
@@ -2176,4 +2262,380 @@ test("equal pubDate ties across indexers use priority then name deterministicall
   } finally {
     server.server.stop(true);
   }
+});
+
+test("paging fetches the next upstream page when page 1 is full and total exceeds it", async () => {
+  const total = 200;
+  const server = startServer((req) => {
+    const url = new URL(req.url);
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    const limit = Number(url.searchParams.get("limit") ?? "100");
+    const count = Math.max(0, Math.min(limit, total - offset));
+    return new Response(
+      rssFeedWithResponse(pagedFeedItems(url.origin, offset, count), url.origin, offset, total),
+      { status: 200, headers: { "Content-Type": "application/xml" } },
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin, { maxUpstreamLimit: 100 });
+    const harness = createHarness(makeConfig([indexer]));
+    const result = await harness.service.search(
+      mapParams({ t: "tvsearch", q: "show", limit: "1000" }),
+      {
+        publicOrigin: "https://nzb.example.com",
+        callerKey: CLIENT_KEY,
+      },
+    );
+    expect(server.requests).toHaveLength(2);
+    const first = new URL(server.requests[0]);
+    const second = new URL(server.requests[1]);
+    expect(first.searchParams.get("offset")).toBe("0");
+    expect(first.searchParams.get("limit")).toBe("100");
+    expect(second.searchParams.get("offset")).toBe("100");
+    expect(second.searchParams.get("limit")).toBe("100");
+    expect(result.items).toHaveLength(200);
+    expect(result.total).toBe(200);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "success",
+        items: 200,
+        fetchedPages: 2,
+        upstreamTotal: 200,
+      },
+    ]);
+    expect(harness.registry.get("aggregator_indexer_requests_total", ["alpha", "success"])).toBe(2);
+    expect(harness.registry.get("aggregator_search_results_total", ["alpha"])).toBe(200);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("paging stops on a short first page", async () => {
+  const server = startServer((req) => {
+    const url = new URL(req.url);
+    const origin = url.origin;
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    return new Response(
+      rssFeedWithResponse(
+        offset === 0 ? pagedFeedItems(origin, 0, 50) : pagedFeedItems(origin, offset, 100),
+        origin,
+        offset,
+        200,
+      ),
+      { status: 200, headers: { "Content-Type": "application/xml" } },
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin, { maxUpstreamLimit: 100 });
+    const harness = createHarness(makeConfig([indexer]));
+    const result = await harness.service.search(mapParams({ t: "tvsearch", limit: "1000" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(server.requests).toHaveLength(1);
+    expect(result.items).toHaveLength(50);
+    expect(result.total).toBe(200);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "success",
+        items: 50,
+        fetchedPages: 1,
+        upstreamTotal: 200,
+      },
+    ]);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("paging stops when upstream total is already reached by page 1", async () => {
+  const server = startServer((req) => {
+    const url = new URL(req.url);
+    return new Response(
+      rssFeedWithResponse(pagedFeedItems(url.origin, 0, 100), url.origin, 0, 100),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/xml" },
+      },
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin, { maxUpstreamLimit: 100 });
+    const harness = createHarness(makeConfig([indexer]));
+    const result = await harness.service.search(mapParams({ t: "tvsearch", limit: "1000" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(server.requests).toHaveLength(1);
+    expect(result.items).toHaveLength(100);
+    expect(result.total).toBe(100);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "success",
+        items: 100,
+        fetchedPages: 1,
+        upstreamTotal: 100,
+      },
+    ]);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("maxUpstreamPages 1 disables extra upstream pages and marks the outcome partial", async () => {
+  const server = startServer((req) => {
+    const url = new URL(req.url);
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    const limit = Number(url.searchParams.get("limit") ?? "100");
+    const count = Math.max(0, Math.min(limit, 200 - offset));
+    return new Response(
+      rssFeedWithResponse(pagedFeedItems(url.origin, offset, count), url.origin, offset, 200),
+      { status: 200, headers: { "Content-Type": "application/xml" } },
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin, { maxUpstreamLimit: 100 });
+    const harness = createHarness(makeConfig([indexer], { maxUpstreamPages: 1 }));
+    const result = await harness.service.search(mapParams({ t: "tvsearch", limit: "1000" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(server.requests).toHaveLength(1);
+    expect(result.items).toHaveLength(100);
+    expect(result.total).toBe(200);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "success",
+        items: 100,
+        fetchedPages: 1,
+        upstreamTotal: 200,
+        partial: true,
+      },
+    ]);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("paging budget exhaustion stops page 2 and reports partial with remaining upstream rows", async () => {
+  const server = startServer(async (req) => {
+    const url = new URL(req.url);
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    if (offset === 0) {
+      await sleep(60);
+    }
+    const limit = Number(url.searchParams.get("limit") ?? "100");
+    const count = Math.max(0, Math.min(limit, 200 - offset));
+    return new Response(
+      rssFeedWithResponse(pagedFeedItems(url.origin, offset, count), url.origin, offset, 200),
+      { status: 200, headers: { "Content-Type": "application/xml" } },
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin, { maxUpstreamLimit: 100, timeoutMs: 1000 });
+    const harness = createHarness(makeConfig([indexer], { pagingBudgetMs: 20 }));
+    const result = await harness.service.search(mapParams({ t: "tvsearch", limit: "1000" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(server.requests).toHaveLength(1);
+    expect(result.items).toHaveLength(100);
+    expect(result.total).toBe(200);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "success",
+        items: 100,
+        fetchedPages: 1,
+        upstreamTotal: 200,
+        partial: true,
+      },
+    ]);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("a page 2 error keeps page 1 items, marks partial, and still reports remaining total", async () => {
+  const server = startServer((req) => {
+    const url = new URL(req.url);
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    if (offset > 0) {
+      return new Response("upstream unavailable", { status: 503 });
+    }
+    return new Response(
+      rssFeedWithResponse(pagedFeedItems(url.origin, 0, 100), url.origin, 0, 200),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/xml" },
+      },
+    );
+  });
+  try {
+    const indexer = makeIndexer(server.origin, { maxUpstreamLimit: 100 });
+    const harness = createHarness(makeConfig([indexer]));
+    const result = await harness.service.search(mapParams({ t: "tvsearch", limit: "1000" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(server.requests).toHaveLength(2);
+    expect(result.items).toHaveLength(100);
+    expect(result.total).toBe(200);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "success",
+        items: 100,
+        fetchedPages: 1,
+        upstreamTotal: 200,
+        partial: true,
+      },
+    ]);
+    expect(harness.registry.get("aggregator_indexer_requests_total", ["alpha", "success"])).toBe(1);
+    expect(harness.registry.get("aggregator_indexer_requests_total", ["alpha", "error"])).toBe(1);
+    expect(harness.registry.get("aggregator_indexer_errors_total", ["alpha", "http_status"])).toBe(
+      1,
+    );
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("total adds remaining upstream rows from partial indexers to merged unique results", async () => {
+  const alphaServer = startServer((req) => {
+    const url = new URL(req.url);
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    const limit = Number(url.searchParams.get("limit") ?? "100");
+    const count = Math.max(0, Math.min(limit, 200 - offset));
+    return new Response(
+      rssFeedWithResponse(
+        pagedFeedItems(url.origin, offset, count, "Alpha.Item"),
+        url.origin,
+        offset,
+        200,
+      ),
+      { status: 200, headers: { "Content-Type": "application/xml" } },
+    );
+  });
+  const betaServer = startServer((req) => {
+    const url = new URL(req.url);
+    return new Response(
+      rssFeedWithResponse(pagedFeedItems(url.origin, 0, 40, "Beta.Item"), url.origin, 0, 40),
+      { status: 200, headers: { "Content-Type": "application/xml" } },
+    );
+  });
+  try {
+    const indexers = [
+      makeIndexer(alphaServer.origin, { name: "alpha", maxUpstreamLimit: 100 }),
+      makeIndexer(betaServer.origin, { name: "beta", maxUpstreamLimit: 100 }),
+    ];
+    const harness = createHarness(makeConfig(indexers, { maxUpstreamPages: 1 }));
+    const result = await harness.service.search(mapParams({ t: "tvsearch", limit: "1000" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(alphaServer.requests).toHaveLength(1);
+    expect(betaServer.requests).toHaveLength(1);
+    expect(result.items).toHaveLength(140);
+    expect(result.total).toBe(240);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "success",
+        items: 100,
+        fetchedPages: 1,
+        upstreamTotal: 200,
+        partial: true,
+      },
+      {
+        indexer: "beta",
+        status: "success",
+        items: 40,
+        fetchedPages: 1,
+        upstreamTotal: 40,
+      },
+    ]);
+  } finally {
+    alphaServer.server.stop(true);
+    betaServer.server.stop(true);
+  }
+});
+
+test("paging does not fetch extra pages when page 1 already fills the requested window", async () => {
+  const makeServer = (prefix: string) =>
+    startServer((req) => {
+      const url = new URL(req.url);
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const limit = Number(url.searchParams.get("limit") ?? "100");
+      const count = Math.max(0, Math.min(limit, 200 - offset));
+      return new Response(
+        rssFeedWithResponse(
+          pagedFeedItems(url.origin, offset, count, prefix),
+          url.origin,
+          offset,
+          200,
+        ),
+        { status: 200, headers: { "Content-Type": "application/xml" } },
+      );
+    });
+  const alphaServer = makeServer("Alpha.Item");
+  const betaServer = makeServer("Beta.Item");
+  try {
+    const indexers = [
+      makeIndexer(alphaServer.origin, { name: "alpha", maxUpstreamLimit: 100 }),
+      makeIndexer(betaServer.origin, { name: "beta", maxUpstreamLimit: 100 }),
+    ];
+    const harness = createHarness(makeConfig(indexers));
+    const result = await harness.service.search(mapParams({ t: "tvsearch", limit: "100" }), {
+      publicOrigin: "https://nzb.example.com",
+      callerKey: CLIENT_KEY,
+    });
+    expect(alphaServer.requests).toHaveLength(1);
+    expect(betaServer.requests).toHaveLength(1);
+    expect(result.items).toHaveLength(100);
+    expect(result.total).toBe(400);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "success",
+        items: 100,
+        fetchedPages: 1,
+        upstreamTotal: 200,
+        partial: true,
+      },
+      {
+        indexer: "beta",
+        status: "success",
+        items: 100,
+        fetchedPages: 1,
+        upstreamTotal: 200,
+        partial: true,
+      },
+    ]);
+  } finally {
+    alphaServer.server.stop(true);
+    betaServer.server.stop(true);
+  }
+});
+
+test("caps max result computation uses achievable enabled paging depth", () => {
+  const indexers = ["alpha", "beta", "gamma"].map((name) =>
+    makeIndexer(`https://${name}.example`, { name, maxUpstreamLimit: 100 }),
+  );
+  const disabled = makeIndexer("https://delta.example", {
+    name: "delta",
+    maxUpstreamLimit: 100,
+    enabled: false,
+  });
+  expect(capsMaxResults(makeConfig(indexers, { maxResults: 1000, maxUpstreamPages: 2 }))).toBe(600);
+  expect(
+    capsMaxResults(makeConfig([...indexers, disabled], { maxResults: 1000, maxUpstreamPages: 2 })),
+  ).toBe(600);
+  expect(capsMaxResults(makeConfig(indexers, { maxResults: 500, maxUpstreamPages: 3 }))).toBe(500);
+  expect(capsMaxResults(makeConfig(indexers, { maxResults: 1000, maxUpstreamPages: 1 }))).toBe(300);
+  expect(capsMaxResults(makeConfig([], { maxResults: 1000, maxUpstreamPages: 2 }))).toBe(0);
 });
