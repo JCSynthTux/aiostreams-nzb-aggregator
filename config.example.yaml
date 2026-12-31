@@ -106,6 +106,15 @@ aggregator:
     # Must be `high` or `medium`. Default: high.
     minConfidence: high
 
+  # Optional default quota fields merged UNDER each indexer's `quotas.<unit>`
+  # entries; indexer values win field by field. Only units present under an
+  # indexer's `quotas` are enabled. Tracking enabled quotas requires `redisUrl`
+  # in secrets.yaml. `reset` currently only accepts `daily`; `resetTime` is
+  # HH:MM (24-hour) in `timezone` (IANA name, default UTC).
+  # quotaDefaults:
+  #   api: { limit: 1000, reset: daily, resetTime: "00:00", timezone: "UTC" }
+  #   nzb: { limit: 500, reset: daily, resetTime: "00:00", timezone: "UTC" }
+
 logging:
   # Minimum severity written to stdout as structured JSON lines.
   # Must be one of the following; default is info.
@@ -179,6 +188,13 @@ indexers:
     # same limit at the next offset). Set this to an indexer's advertised
     # caps `limits max` (for example 100) when it is lower than maxResults.
     # maxUpstreamLimit: 100
+    # Optional per-indexer daily quotas (api = search page requests, nzb =
+    # grab downloads). Omitted fields fall back to aggregator.quotaDefaults,
+    # then timezone defaults to UTC. Requires redisUrl in secrets.yaml when
+    # this indexer is enabled.
+    # quotas:
+    #   api: { limit: 1000, reset: daily, resetTime: "00:00", timezone: "Africa/Johannesburg" }
+    #   nzb: { limit: 500, reset: daily, resetTime: "00:00", timezone: "Africa/Johannesburg" }
   # Example 2: an AltHub-like Newznab indexer (placeholder host).
   - name: althub-example
     url: https://api.althub.example.com

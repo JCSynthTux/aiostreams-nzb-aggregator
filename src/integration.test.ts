@@ -7,6 +7,7 @@ import { XMLParser } from "fast-xml-parser";
 import { DEFAULT_CATS, type ResolvedIndexer, type RuntimeConfig } from "./config";
 import { createLogger, type LogLevel, type WritableSink } from "./logger";
 import { xmlEscape } from "./newznab";
+import { createMemoryQuotaStore, type QuotaStore } from "./quota-store";
 import { type App, type AppDeps, createApp, createRuntimeDeps } from "./server";
 
 const CLIENT_KEY = "client-key+1&2";
@@ -132,6 +133,12 @@ function createHarness(
     maxUpstreamLimit?: number;
     maxUpstreamPages?: number;
     pagingBudgetMs?: number;
+    quotas?: {
+      alpha?: NonNullable<ResolvedIndexer["quotas"]>;
+      beta?: NonNullable<ResolvedIndexer["quotas"]>;
+    };
+    now?: () => number;
+    quotaStore?: QuotaStore;
   } = {},
 ): Harness {
   const alpha = startFakeUpstream();
@@ -149,6 +156,7 @@ function createHarness(
     catMap: undefined,
     grabHosts: [],
     maxUpstreamLimit: options.maxUpstreamLimit ?? 500,
+    ...(options.quotas?.alpha !== undefined ? { quotas: options.quotas.alpha } : {}),
     apiKey: ALPHA_KEY,
   };
   const betaIndexer: ResolvedIndexer = {
@@ -164,6 +172,7 @@ function createHarness(
     catMap: undefined,
     grabHosts: [],
     maxUpstreamLimit: options.maxUpstreamLimit ?? 500,
+    ...(options.quotas?.beta !== undefined ? { quotas: options.quotas.beta } : {}),
     apiKey: BETA_KEY,
   };
   const config: RuntimeConfig = {
@@ -193,7 +202,10 @@ function createHarness(
     },
   };
   const logger = createLogger(config.logLevel, sink);
-  const deps = createRuntimeDeps(config, logger);
+  const deps = createRuntimeDeps(config, logger, {
+    now: options.now,
+    quotaStore: options.quotaStore,
+  });
   const app = createApp(deps);
   return {
     app,
@@ -202,6 +214,7 @@ function createHarness(
     beta,
     logs: () => buffer,
     async cleanup() {
+      await deps.quotas?.close();
       await alpha.stop();
       await beta.stop();
     },
@@ -1544,6 +1557,142 @@ test("paging returns 150 results across two upstream pages with total 150", asyn
       'aggregator_indexer_requests_total{indexer="alpha",status="success"} 2',
     );
     expect(metricsBody).toContain('aggregator_search_results_total{indexer="alpha"} 150');
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("HTTP integration: quota skips indexers, logs quota fields, serves quota metrics, and returns XML error on grab", async () => {
+  const nowMs = Date.parse("2026-06-15T10:00:00Z");
+  const quotaStore = createMemoryQuotaStore({ now: () => nowMs });
+  const apiQuota = { limit: 3, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const nzbQuota = { limit: 1, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const harness = createHarness({
+    logLevel: "info",
+    maxUpstreamLimit: 2,
+    maxUpstreamPages: 2,
+    quotas: {
+      alpha: { api: apiQuota, nzb: nzbQuota },
+      beta: { api: apiQuota },
+    },
+    now: () => nowMs,
+    quotaStore,
+  });
+  const paginated = (origin: string) => (_req: Request, url: URL) => {
+    if (url.pathname === "/api") {
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      return new Response(
+        rssFeed(
+          [
+            { title: `${origin}-item-${offset + 1}`, guid: `${origin}-g-${offset + 1}` },
+            { title: `${origin}-item-${offset + 2}`, guid: `${origin}-g-${offset + 2}` },
+          ],
+          origin,
+          { offset, total: 10 },
+        ),
+        { headers: { "Content-Type": "application/rss+xml" } },
+      );
+    }
+    return new Response("NZB-DATA", {
+      status: 200,
+      headers: { "Content-Type": "application/x-nzb" },
+    });
+  };
+  try {
+    harness.alpha.setHandler(paginated(harness.alpha.origin));
+    harness.beta.setHandler(paginated(harness.beta.origin));
+
+    // Search 1: both indexers fetch 2 pages (2 api units each).
+    const first = await harness.app.request(searchPath({ t: "search", q: "x", limit: "6" }));
+    expect(first.status).toBe(200);
+    expect(harness.alpha.requests).toHaveLength(2);
+    expect(harness.beta.requests).toHaveLength(2);
+
+    // Search 2: page 1 allowed (3rd unit), page 2 denied -> partial quota_api.
+    const second = await harness.app.request(searchPath({ t: "search", q: "x", limit: "6" }));
+    expect(second.status).toBe(200);
+    expect(harness.alpha.requests).toHaveLength(3);
+    expect(harness.beta.requests).toHaveLength(3);
+
+    // Search 3: page 1 denied -> skipped, no upstream calls.
+    const third = await harness.app.request(searchPath({ t: "search", q: "x", limit: "6" }));
+    expect(third.status).toBe(200);
+    expect(harness.alpha.requests).toHaveLength(3);
+    expect(harness.beta.requests).toHaveLength(3);
+
+    const logLines = harness
+      .logs()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const requestLogs = logLines.filter((entry) => entry.msg === "request");
+    const lastSearch = requestLogs
+      .filter((entry) => String(entry.path).startsWith("/api?t=search"))
+      .at(-1);
+    expect(lastSearch).toBeDefined();
+    const indexers = lastSearch?.indexers as Record<string, Record<string, unknown>>;
+    expect(indexers.alpha).toMatchObject({
+      status: "skipped",
+      reason: "quota_api",
+      pages: 0,
+      quota: { unit: "api", used: 3, limit: 3 },
+    });
+    expect(indexers.beta).toMatchObject({ status: "skipped", reason: "quota_api" });
+    const partialSearch = requestLogs
+      .filter((entry) => String(entry.path).startsWith("/api?t=search"))
+      .at(-2);
+    const partialIndexers = partialSearch?.indexers as Record<string, Record<string, unknown>>;
+    expect(partialIndexers.alpha).toMatchObject({
+      status: "partial",
+      reason: "quota_api",
+      pages: 1,
+      partial: true,
+      quota: { unit: "api", used: 3, limit: 3 },
+    });
+
+    const metricsResponse = await harness.app.request("/metrics");
+    const metricsBody = await metricsResponse.text();
+    expect(metricsBody).toContain('aggregator_indexer_quota_limit{indexer="alpha",unit="api"} 3');
+    expect(metricsBody).toContain('aggregator_indexer_quota_used{indexer="alpha",unit="api"} 3');
+    expect(metricsBody).toContain(
+      'aggregator_indexer_quota_exhausted{indexer="alpha",unit="api"} 1',
+    );
+    expect(metricsBody).toContain(
+      `aggregator_indexer_quota_resets_at_seconds{indexer="alpha",unit="api"} ${Math.floor(Date.parse("2026-06-16T00:00:00Z") / 1000)}`,
+    );
+    expect(metricsBody).toContain("aggregator_quota_store_up 1");
+
+    const alphaIndexer = harness.deps.config.indexers[0];
+    const token = harness.deps.grab.signTarget({
+      indexer: alphaIndexer,
+      url: `${harness.alpha.origin}/nzb/1`,
+    });
+    const grabPath = `/api?t=get&guid=${encodeURIComponent(token)}&apikey=${encodeURIComponent(CLIENT_KEY)}`;
+    const grabOne = await harness.app.request(grabPath);
+    expect(grabOne.status).toBe(200);
+    expect(await grabOne.text()).toBe("NZB-DATA");
+    const grabTwo = await harness.app.request(grabPath);
+    expect(grabTwo.status).toBe(200);
+    expect(grabTwo.headers.get("content-type")).toContain("application/xml");
+    const grabBody = await grabTwo.text();
+    expect(grabBody).toContain('<error code="900"');
+    expect(grabBody).toContain("Indexer quota exceeded (nzb); resets at 2026-06-16T00:00:00+00:00");
+    expect(harness.alpha.requests.filter((entry) => entry.url.pathname === "/nzb/1")).toHaveLength(
+      1,
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("no configured quotas means no quota manager and no quota store metrics", async () => {
+  const harness = createHarness();
+  try {
+    expect(harness.deps.quotas).toBeUndefined();
+    const metricsResponse = await harness.app.request("/metrics");
+    const body = await metricsResponse.text();
+    expect(body).not.toContain("aggregator_quota_store_up");
+    expect(body).not.toContain("aggregator_indexer_quota_limit{");
   } finally {
     await harness.cleanup();
   }

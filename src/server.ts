@@ -13,6 +13,8 @@ import {
   type MetricsRegistry,
 } from "./metrics";
 import { capsXml, errorXml, rssXml } from "./newznab";
+import { createQuotaManager, type QuotaManager, type QuotaTarget } from "./quota";
+import { createRedisQuotaStore, type QuotaStore } from "./quota-store";
 import {
   createSearchService,
   type IndexerOutcome,
@@ -38,6 +40,7 @@ export interface AppDeps {
   search: SearchService;
   grab: GrabService;
   authenticator: Authenticator;
+  quotas?: QuotaManager;
   now?: () => number;
   /** Initial readiness state; defaults to true. */
   ready?: boolean;
@@ -56,6 +59,8 @@ export interface RuntimeAppOptions {
   now?: () => number;
   ready?: boolean;
   drainTimeoutMs?: number;
+  /** Override the quota store (tests use the memory store). */
+  quotaStore?: QuotaStore;
 }
 
 /**
@@ -68,15 +73,62 @@ export function createRuntimeDeps(
   options: RuntimeAppOptions = {},
 ): AppDeps {
   const registry = createRegistry();
+  const quotaTargets: QuotaTarget[] = [];
+  for (const indexer of config.indexers) {
+    if (!indexer.enabled || indexer.quotas === undefined) {
+      continue;
+    }
+    for (const unit of ["api", "nzb"] as const) {
+      const quota = indexer.quotas[unit];
+      if (quota !== undefined) {
+        quotaTargets.push({ indexer: indexer.name, unit, quota });
+      }
+    }
+  }
   const metrics = createAggregatorMetrics(registry, {
     indexers: config.indexers.map((indexer) => indexer.name),
+    quotas: quotaTargets.map((target) => ({ indexer: target.indexer, unit: target.unit })),
+    quotaStore: quotaTargets.length > 0,
   });
+  let quotas: QuotaManager | undefined;
+  if (quotaTargets.length > 0) {
+    const store =
+      options.quotaStore ??
+      (config.redisUrl !== undefined
+        ? createRedisQuotaStore(config.redisUrl, {
+            logger,
+            timeoutMs: 500,
+            now: options.now,
+            targets: quotaTargets.map((target) => ({
+              indexer: target.indexer,
+              unit: target.unit,
+              limit: target.quota.limit,
+              resetTime: target.quota.resetTime,
+              timezone: target.quota.timezone,
+            })),
+            onError: (op) => metrics.quotaStoreErrorsTotal.inc(op),
+            onUpChange: (isUp) => metrics.quotaStoreUp.set(isUp ? 1 : 0),
+          })
+        : undefined);
+    if (store !== undefined) {
+      quotas = createQuotaManager({
+        store,
+        metrics,
+        logger,
+        targets: quotaTargets,
+        now: options.now,
+      });
+      metrics.quotaStoreUp.set(store.up ? 1 : 0);
+      quotas.start();
+    }
+  }
   const upstream = createUpstreamClient({ metrics, logger });
   const search = createSearchService({
     config,
     metrics,
     logger,
     upstream,
+    quotas,
     now: options.now,
   });
   const grab = createGrabService({
@@ -84,6 +136,7 @@ export function createRuntimeDeps(
     metrics,
     logger,
     upstream,
+    quotas,
     now: options.now,
   });
   const authenticator = createAuthenticator(config.auth.apiKeys);
@@ -96,6 +149,7 @@ export function createRuntimeDeps(
     search,
     grab,
     authenticator,
+    quotas,
     now: options.now,
     ready: options.ready,
     drainTimeoutMs: options.drainTimeoutMs,
@@ -158,22 +212,49 @@ function populateSearchLogContext(url: URL, context: RequestLogContext, logTitle
 function summarizeOutcomes(outcomes: IndexerOutcome[]): NonNullable<RequestLogContext["indexers"]> {
   const summary: NonNullable<RequestLogContext["indexers"]> = {};
   for (const outcome of outcomes) {
-    summary[outcome.indexer] =
-      outcome.status === "success"
+    const quota =
+      outcome.quota !== undefined
         ? {
-            status: "success",
-            items: outcome.items,
-            pages: outcome.fetchedPages,
-            ...(outcome.partial ? { partial: true } : {}),
-            ...(outcome.upstreamTotal !== undefined
-              ? { upstreamTotal: outcome.upstreamTotal }
-              : {}),
+            quota: {
+              unit: outcome.quota.unit,
+              used: outcome.quota.used,
+              limit: outcome.quota.limit,
+            },
           }
-        : {
-            status: "error",
-            pages: outcome.fetchedPages,
-            ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
-          };
+        : {};
+    if (outcome.status === "success") {
+      summary[outcome.indexer] = {
+        status: "success",
+        items: outcome.items,
+        pages: outcome.fetchedPages,
+        ...(outcome.partial ? { partial: true } : {}),
+        ...(outcome.upstreamTotal !== undefined ? { upstreamTotal: outcome.upstreamTotal } : {}),
+      };
+    } else if (outcome.status === "partial") {
+      summary[outcome.indexer] = {
+        status: "partial",
+        items: outcome.items,
+        pages: outcome.fetchedPages,
+        partial: true,
+        ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
+        ...(outcome.upstreamTotal !== undefined ? { upstreamTotal: outcome.upstreamTotal } : {}),
+        ...quota,
+      };
+    } else if (outcome.status === "skipped") {
+      summary[outcome.indexer] = {
+        status: "skipped",
+        pages: outcome.fetchedPages,
+        ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
+        ...quota,
+      };
+    } else {
+      summary[outcome.indexer] = {
+        status: "error",
+        pages: outcome.fetchedPages,
+        ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
+        ...quota,
+      };
+    }
   }
   return summary;
 }
@@ -234,7 +315,7 @@ function extractSearchParams(url: URL): SearchParams {
 }
 
 export function createApp(deps: AppDeps): App {
-  const { config, logger, registry, search, grab, authenticator } = deps;
+  const { config, logger, registry, search, grab, authenticator, quotas } = deps;
   const nowMs = deps.now ?? Date.now;
   const drainTimeoutMs = deps.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   const configuredBaseUrl =
@@ -503,29 +584,33 @@ export function createApp(deps: AppDeps): App {
   const stop = async (): Promise<void> => {
     draining = true;
     ready = false;
-    if (inFlight === 0) {
-      return;
+    if (inFlight > 0) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const done = (): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+          const index = drainWaiters.indexOf(done);
+          if (index >= 0) {
+            drainWaiters.splice(index, 1);
+          }
+          resolve();
+        };
+        timer = setTimeout(done, drainTimeoutMs);
+        drainWaiters.push(done);
+      });
     }
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const done = (): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (timer !== undefined) {
-          clearTimeout(timer);
-        }
-        const index = drainWaiters.indexOf(done);
-        if (index >= 0) {
-          drainWaiters.splice(index, 1);
-        }
-        resolve();
-      };
-      timer = setTimeout(done, drainTimeoutMs);
-      drainWaiters.push(done);
-    });
+    try {
+      await quotas?.close();
+    } catch {
+      // Quota store shutdown failures must not block process exit.
+    }
   };
 
   const request = (path: string, init?: RequestInit): Promise<Response> => {

@@ -79,6 +79,7 @@ export function redactPath(pathWithQuery: string): string {
 
 const ACCESS_TOKEN_PATTERN = /[A-Za-z0-9_-]{24,}/gu;
 const URL_QUERY_PATTERN = /(https?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/giu;
+const REDIS_URL_PATTERN = /\b(?:redis|rediss|valkey|valkeys):\/\/[^\s"'<>]*/giu;
 const SENSITIVE_PARAM_PATTERN =
   /(?:\b(?:apikey|api_key|api-key|rsstoken|token|key|password|passwd|secret|cookie|proxy|r)=)[^\s&"'<>]*/giu;
 
@@ -107,6 +108,7 @@ export function sanitizeUpstreamDetail(
   }
   text = text
     .replace(URL_QUERY_PATTERN, "$1?[REDACTED]")
+    .replace(REDIS_URL_PATTERN, "[REDACTED]")
     .replace(SENSITIVE_PARAM_PATTERN, "[REDACTED]")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/giu, "Bearer [REDACTED]")
     .replace(ACCESS_TOKEN_PATTERN, "[REDACTED]");
@@ -211,8 +213,14 @@ export function createLogger(level: LogLevel, stream: WritableSink = process.std
   };
 }
 
+export interface IndexerOutcomeQuotaLog {
+  unit: "api" | "nzb";
+  used: number;
+  limit: number;
+}
+
 export interface IndexerOutcomeLog {
-  status: "success" | "error";
+  status: "success" | "error" | "skipped" | "partial";
   items?: number;
   reason?: string;
   /** Upstream pages successfully fetched for this indexer in this search. */
@@ -221,6 +229,8 @@ export interface IndexerOutcomeLog {
   partial?: boolean;
   /** Upstream `<newznab:response total>` when reported. */
   upstreamTotal?: number;
+  /** Quota counters for quota denials and partial quota outcomes. */
+  quota?: IndexerOutcomeQuotaLog;
 }
 
 /**

@@ -11,6 +11,7 @@ A stateless Newznab-compatible aggregator for [AIOStreams](https://github.com/Vi
 - Deduplication (normalized title + size, GUID, and URL) and deterministic ordering by `pubDate`, with `limit`/`offset` pagination over the merged set.
 - Depth-aware upstream paging: up to `maxUpstreamPages` (default 2) sequential pages per indexer within a shared `pagingBudgetMs` (default 2500 ms), quota-aware (page 1 already filling the window prevents extra pages), with honest `total` including unfetched upstream rows and `t=caps` advertising the achievable depth.
 - Per-indexer category handling: default movie/TV categories when the client omits `cat`, `catMap` remapping, or `catMode: strip`.
+- Optional per-indexer **daily API and NZB quotas** tracked in Redis: skip exhausted indexers automatically, return Newznab XML error 900 on denied grabs with the reset time, sync in-band upstream limit errors, fail open when Redis is down, and expose quota usage/reset metrics.
 - Stateless HMAC-signed, expiring grab links for NZB downloads, with origin/redirect containment (`grabHosts`) so upstream keys never leak.
 - Separate config and secrets YAML files with fail-fast startup validation and secret redaction in logs.
 - Optional HTTP proxy, browser-like User-Agent, and upstream result cap per aggregator or per indexer; inbound client User-Agent is never forwarded.
@@ -20,7 +21,7 @@ A stateless Newznab-compatible aggregator for [AIOStreams](https://github.com/Vi
 
 ## Architecture
 
-The aggregator is a single stateless HTTP process. It holds no cache or database and writes nothing to disk; two YAML files (config and secrets) are read once at startup. Searches fan out concurrently to the enabled indexers, each called with its own API key, proxy, User-Agent, timeout, category mapping and result cap. Results are validated, attributed to their source indexer, merged, deduplicated, sorted and paginated. Every enclosure URL returned to the client points back at the aggregator's own `/api?t=get` with a signed, expiring `guid` token; on grab, the aggregator re-validates the token and target, then streams the NZB from the source indexer.
+The aggregator is a single HTTP process that is stateless by default. It holds no cache or database and writes nothing to disk; two YAML files (config and secrets) are read once at startup. Per-indexer quotas are the one optional stateful component: when configured, small daily counters live in Redis with bounded TTLs so usage survives restarts and is shared across replicas; without quotas no Redis connection is made. See the [architecture context diagram](docs/diagrams/architecture-context.svg) (interactive: [HTML](docs/diagrams/architecture-context.html)) for the full component view including Redis, Prometheus/Grafana, proxy, and indexers. Searches fan out concurrently to the enabled indexers, each called with its own API key, proxy, User-Agent, timeout, category mapping and result cap. Results are validated, attributed to their source indexer, merged, deduplicated, sorted and paginated. Every enclosure URL returned to the client points back at the aggregator's own `/api?t=get` with a signed, expiring `guid` token; on grab, the aggregator re-validates the token and target, then streams the NZB from the source indexer.
 
 ```text
                          search path
@@ -38,6 +39,8 @@ AIOStreams ──GET enclosure URL (t=get)────────────�
                                                           indexer that supplied the item
            ◀── application/x-nzb stream (NZB bytes)
 ```
+
+Optional quota reservation flow: [`docs/diagrams/quota-reservation-sequence.svg`](docs/diagrams/quota-reservation-sequence.svg) and quota lifecycle: [`docs/diagrams/quota-lifecycle.svg`](docs/diagrams/quota-lifecycle.svg).
 
 ## Quick start
 
@@ -92,11 +95,18 @@ aggregator:
   maxUpstreamPages: 2
   pagingBudgetMs: 2500
   grabLinkTtlHours: 24
+  # optional quota defaults merged under each indexer's quotas
+  # quotaDefaults:
+  #   api: { limit: 1000, reset: daily, resetTime: "00:00", timezone: "UTC" }
 indexers:
   - name: miatrix
     url: https://nzb.example.net
     priority: 10
     maxUpstreamLimit: 100
+    # optional daily quotas (requires redisUrl in secrets.yaml)
+    # quotas:
+    #   api: { limit: 1000, reset: daily, resetTime: "00:00", timezone: "UTC" }
+    #   nzb: { limit: 500, reset: daily, resetTime: "00:00", timezone: "UTC" }
 ```
 
 ```yaml
@@ -105,6 +115,8 @@ auth:
   apiKeys:
     - "<client-key-given-to-AIOStreams>"
 grabSecret: "<openssl rand -base64 48>"
+# optional; required when any enabled indexer configures quotas
+# redisUrl: "redis://redis.aiostreams-nzb-aggregator.svc.cluster.local:6379/0"
 indexers:
   - name: miatrix
     apiKey: "<upstream-indexer-api-key>"
@@ -125,17 +137,23 @@ If AIOStreams uses its own addon proxy (`ADDON_PROXY` / `ADDON_PROXY_CONFIG`), e
 
 `GET /metrics` is unauthenticated Prometheus text format (0.0.4). Metrics are process-local and reset on restart. Every family and every label combination for configured indexers (enabled or disabled) is pre-registered at 0 on a fresh process, including all histogram buckets, so dashboards show zero lines instead of gaps before first traffic.
 
-| Metric                                        | Type      | Labels              | Meaning                                                      |
-| --------------------------------------------- | --------- | ------------------- | ------------------------------------------------------------ |
-| `aggregator_searches_total`                   | counter   | —                   | Accepted client searches.                                    |
-| `aggregator_search_duration_seconds`          | histogram | —                   | Total client search duration.                                |
-| `aggregator_search_results_total`             | counter   | `indexer`           | Parsed upstream items per indexer before dedup.              |
-| `aggregator_indexer_requests_total`           | counter   | `indexer`, `status` | Upstream requests (`success\|error\|timeout`).               |
-| `aggregator_indexer_request_duration_seconds` | histogram | `indexer`           | Upstream request duration.                                   |
-| `aggregator_indexer_errors_total`             | counter   | `indexer`, `reason` | Errors (`timeout\|network\|http_status\|invalid_response`).  |
-| `aggregator_active_upstream_requests`         | gauge     | `indexer`           | In-flight upstream requests.                                 |
-| `aggregator_grabs_total`                      | counter   | `indexer`           | Successful NZB grabs — which indexer supplies the most NZBs. |
-| `aggregator_grab_duration_seconds`            | histogram | `indexer`           | Grab duration.                                               |
+| Metric                                        | Type      | Labels              | Meaning                                                                      |
+| --------------------------------------------- | --------- | ------------------- | ---------------------------------------------------------------------------- |
+| `aggregator_searches_total`                   | counter   | —                   | Accepted client searches.                                                    |
+| `aggregator_search_duration_seconds`          | histogram | —                   | Total client search duration.                                                |
+| `aggregator_search_results_total`             | counter   | `indexer`           | Parsed upstream items per indexer before dedup.                              |
+| `aggregator_indexer_requests_total`           | counter   | `indexer`, `status` | Upstream requests (`success\|error\|timeout`).                               |
+| `aggregator_indexer_request_duration_seconds` | histogram | `indexer`           | Upstream request duration.                                                   |
+| `aggregator_indexer_errors_total`             | counter   | `indexer`, `reason` | Errors (`timeout\|network\|http_status\|invalid_response\|quota_exhausted`). |
+| `aggregator_indexer_quota_limit`              | gauge     | `indexer`, `unit`   | Configured quota limit per window.                                           |
+| `aggregator_indexer_quota_used`               | gauge     | `indexer`, `unit`   | Quota units consumed in the current window.                                  |
+| `aggregator_indexer_quota_exhausted`          | gauge     | `indexer`, `unit`   | 1 when the quota is exhausted, else 0.                                       |
+| `aggregator_indexer_quota_resets_at_seconds`  | gauge     | `indexer`, `unit`   | Unix timestamp of the next reset.                                            |
+| `aggregator_quota_store_up`                   | gauge     | —                   | Redis quota store reachable (1) or failing open (0).                         |
+| `aggregator_quota_store_errors_total`         | counter   | `op`                | Quota store failures (`reserve\|mark\|refresh`).                             |
+| `aggregator_active_upstream_requests`         | gauge     | `indexer`           | In-flight upstream requests.                                                 |
+| `aggregator_grabs_total`                      | counter   | `indexer`           | Successful NZB grabs — which indexer supplies the most NZBs.                 |
+| `aggregator_grab_duration_seconds`            | histogram | `indexer`           | Grab duration.                                                               |
 
 Full metric and label semantics: [`docs/observability.md`](docs/observability.md). A bundled Grafana dashboard with provisioning examples is included — see [Grafana dashboard](docs/observability.md#grafana-dashboard).
 
@@ -199,12 +217,13 @@ More: [`docs/troubleshooting.md`](docs/troubleshooting.md).
 ## Documentation
 
 - [`docs/README.md`](docs/README.md) — documentation index.
-- [`docs/configuration.md`](docs/configuration.md) — every config and secrets field, environment variables, precedence, fail-fast validation, categories, limits, `grabHosts`.
+- [`docs/configuration.md`](docs/configuration.md) — every config and secrets field, environment variables, precedence, fail-fast validation, categories, limits, `grabHosts`, quotas and Redis.
 - [`docs/aiostreams.md`](docs/aiostreams.md) — AIOStreams addon setup, proxy interaction, `publicBaseUrl` guidance.
 - [`docs/deployment.md`](docs/deployment.md) — Docker, Kubernetes, Flux/GitOps, probes, Prometheus, scaling, proxy egress.
 - [`docs/releasing.md`](docs/releasing.md) — automatic versioning, changelog rules, image tags, re-running a release.
 - [`docs/observability.md`](docs/observability.md) — metrics reference, log fields, PromQL alerts.
-- [`docs/troubleshooting.md`](docs/troubleshooting.md) — symptom, cause, fix tables from real incidents.
+- [`docs/troubleshooting.md`](docs/troubleshooting.md) — symptom, cause, fix tables from real incidents, including quota exceeded and fail-open.
+- [`docs/README.md`](docs/README.md) — documentation index plus links to the Archify architecture, quota-reservation, and quota-lifecycle diagrams in [`docs/diagrams/`](docs/diagrams/).
 - [`docs/api.md`](docs/api.md) — Newznab endpoints, parameters, error codes, grab token format.
 - [`config.example.yaml`](config.example.yaml) and [`secrets.example.yaml`](secrets.example.yaml) — fully commented examples.
 - [`openspec/`](openspec/) — specifications and change proposals.

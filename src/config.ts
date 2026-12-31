@@ -2,8 +2,10 @@ import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { isLogLevel, LOG_LEVELS, type LogLevel } from "./logger";
+import { isValidTimeZone, type QuotaUnit } from "./quota-window";
 
 export { redactPath } from "./logger";
+export type { QuotaUnit } from "./quota-window";
 
 export const DEFAULT_CATS =
   "2000,2010,2020,2030,2040,2045,2050,2060,2070,2080,2090,5000,5010,5020,5030,5040,5045,5050,5060,5070,5080,5090";
@@ -22,6 +24,18 @@ export class ConfigError extends Error {
 }
 
 export type CatMode = "passthrough" | "strip";
+
+export interface ResolvedQuota {
+  limit: number;
+  reset: "daily";
+  resetTime: string;
+  timezone: string;
+}
+
+export interface IndexerQuotas {
+  api?: ResolvedQuota;
+  nzb?: ResolvedQuota;
+}
 
 export type LanguageInferenceMinConfidence = "high" | "medium";
 
@@ -47,6 +61,8 @@ export interface ResolvedIndexer {
   grabHosts: string[];
   /** Maximum upstream `limit` for this indexer; defaults to aggregator.maxResults. */
   maxUpstreamLimit: number;
+  /** Optional per-unit quota configuration (api and/or nzb). */
+  quotas?: IndexerQuotas;
   apiKey: string;
 }
 
@@ -73,6 +89,8 @@ export interface RuntimeConfig {
     apiKeys: string[];
   };
   grabSecret: string;
+  /** Optional Redis URL; required when any enabled indexer configures quotas. */
+  redisUrl?: string;
   logLevel: LogLevel;
   logTitles: boolean;
 }
@@ -222,6 +240,28 @@ const catMapSchema = z.record(z.string(), z.string()).superRefine((value, ctx) =
   }
 });
 
+const quotaLimitSchema = z.number().int().min(1, "must be an integer >= 1");
+
+const quotaResetTimeSchema = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d$/u, "must be HH:MM (00:00 to 23:59)");
+
+const quotaTimezoneSchema = z
+  .string()
+  .refine(isValidTimeZone, { message: "must be a valid IANA time zone" });
+
+const PartialQuotaSchema = z.object({
+  limit: quotaLimitSchema.optional(),
+  reset: z.enum(["daily"], { error: "must be daily" }).optional(),
+  resetTime: quotaResetTimeSchema.optional(),
+  timezone: quotaTimezoneSchema.optional(),
+});
+
+const PartialQuotasSchema = z.object({
+  api: PartialQuotaSchema.optional(),
+  nzb: PartialQuotaSchema.optional(),
+});
+
 const IndexerSchema = z.object({
   name: nonBlankString,
   url: indexerUrlSchema,
@@ -235,6 +275,7 @@ const IndexerSchema = z.object({
   catMap: catMapSchema.optional(),
   grabHosts: z.array(grabHostSchema).default([]),
   maxUpstreamLimit: z.number().int().positive().optional(),
+  quotas: PartialQuotasSchema.optional(),
 });
 
 const ServerSchema = z.object({
@@ -263,6 +304,7 @@ const AggregatorSchema = z.object({
     enabled: false,
     minConfidence: "high",
   }),
+  quotaDefaults: PartialQuotasSchema.default({}),
 });
 
 const LoggingSchema = z.object({
@@ -282,6 +324,7 @@ const SecretsSchema = z.object({
     apiKeys: z.array(z.string()),
   }),
   grabSecret: z.string(),
+  redisUrl: z.string().optional(),
   indexers: z.array(
     z.object({
       name: z.string(),
@@ -289,6 +332,17 @@ const SecretsSchema = z.object({
     }),
   ),
 });
+
+function isValidRedisUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === "redis:" || parsed.protocol === "rediss:") && parsed.hostname.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
 
 function formatZodError(label: string, error: z.ZodError): ConfigError {
   const details = error.issues.slice(0, 8).map((issue) => {
@@ -349,6 +403,7 @@ function loadSecretsDocument(raw: unknown): z.infer<typeof SecretsSchema> {
   const normalized = {
     auth: raw.auth,
     grabSecret: raw.grabSecret,
+    redisUrl: raw.redisUrl,
     indexers: raw.indexers === undefined ? [] : raw.indexers,
   };
 
@@ -366,6 +421,9 @@ function loadSecretsDocument(raw: unknown): z.infer<typeof SecretsSchema> {
   }
   if (secrets.grabSecret.length < 32) {
     throw new ConfigError("Invalid secrets: grabSecret must be at least 32 characters");
+  }
+  if (secrets.redisUrl !== undefined && !isValidRedisUrl(secrets.redisUrl)) {
+    throw new ConfigError("Invalid secrets: redisUrl must be a redis:// or rediss:// URL");
   }
 
   const seenSecretNames = new Set<string>();
@@ -386,10 +444,60 @@ function normalizePublicBaseUrl(value: string): string {
   return value.replace(/\/+$/u, "");
 }
 
+type PartialQuota = z.infer<typeof PartialQuotaSchema>;
+type PartialQuotas = z.infer<typeof PartialQuotasSchema>;
+
+function resolveQuotaUnit(
+  configured: PartialQuota,
+  defaults: PartialQuota | undefined,
+  index: number,
+  unit: QuotaUnit,
+): ResolvedQuota {
+  const limit = configured.limit ?? defaults?.limit;
+  const reset = configured.reset ?? defaults?.reset;
+  const resetTime = configured.resetTime ?? defaults?.resetTime;
+  const timezone = configured.timezone ?? defaults?.timezone ?? "UTC";
+  if (limit === undefined) {
+    throw new ConfigError(
+      `Invalid configuration: indexers.${index}.quotas.${unit}.limit must resolve to an integer >= 1 (set it directly or in aggregator.quotaDefaults)`,
+    );
+  }
+  if (reset === undefined) {
+    throw new ConfigError(
+      `Invalid configuration: indexers.${index}.quotas.${unit}.reset must resolve to daily (set it directly or in aggregator.quotaDefaults)`,
+    );
+  }
+  if (resetTime === undefined) {
+    throw new ConfigError(
+      `Invalid configuration: indexers.${index}.quotas.${unit}.resetTime must resolve to HH:MM (set it directly or in aggregator.quotaDefaults)`,
+    );
+  }
+  return { limit, reset, resetTime, timezone };
+}
+
+function resolveQuotas(
+  configured: PartialQuotas | undefined,
+  defaults: PartialQuotas,
+  index: number,
+): IndexerQuotas | undefined {
+  if (configured === undefined) {
+    return undefined;
+  }
+  const quotas: IndexerQuotas = {};
+  if (configured.api !== undefined) {
+    quotas.api = resolveQuotaUnit(configured.api, defaults.api, index, "api");
+  }
+  if (configured.nzb !== undefined) {
+    quotas.nzb = resolveQuotaUnit(configured.nzb, defaults.nzb, index, "nzb");
+  }
+  return quotas.api === undefined && quotas.nzb === undefined ? undefined : quotas;
+}
+
 function resolveIndexer(
   configured: z.infer<typeof IndexerSchema>,
   aggregator: z.infer<typeof AggregatorSchema>,
   apiKey: string,
+  quotas: IndexerQuotas | undefined,
 ): ResolvedIndexer {
   const parsedUrl = new URL(configured.url);
   const globalProxy =
@@ -416,6 +524,7 @@ function resolveIndexer(
     catMap: configured.catMap,
     grabHosts: Array.from(new Set(configured.grabHosts.map((host) => host.toLowerCase()))),
     maxUpstreamLimit: configured.maxUpstreamLimit ?? aggregator.maxResults,
+    ...(quotas !== undefined ? { quotas } : {}),
     apiKey,
   };
 }
@@ -455,13 +564,23 @@ export function loadRuntimeConfig(
     secretKeys.set(entry.name, entry.apiKey);
   }
 
-  const indexers: ResolvedIndexer[] = config.indexers.map((configured) => {
+  const indexers: ResolvedIndexer[] = config.indexers.map((configured, index) => {
     const apiKey = secretKeys.get(configured.name) ?? "";
     if (configured.enabled && apiKey.trim().length === 0) {
       throw new ConfigError(`Enabled indexer "${configured.name}" is missing an API key`);
     }
-    return resolveIndexer(configured, config.aggregator, apiKey);
+    const quotas = resolveQuotas(configured.quotas, config.aggregator.quotaDefaults, index);
+    return resolveIndexer(configured, config.aggregator, apiKey, quotas);
   });
+
+  const enabledQuotasConfigured = indexers.some(
+    (indexer) => indexer.enabled && indexer.quotas !== undefined,
+  );
+  if (enabledQuotasConfigured && secrets.redisUrl === undefined) {
+    throw new ConfigError(
+      "Invalid secrets: redisUrl is required when enabled indexers configure quotas",
+    );
+  }
 
   let port = config.server.port;
   if (env.PORT !== undefined) {
@@ -516,6 +635,7 @@ export function loadRuntimeConfig(
       apiKeys: [...secrets.auth.apiKeys],
     },
     grabSecret: secrets.grabSecret,
+    ...(secrets.redisUrl !== undefined ? { redisUrl: secrets.redisUrl } : {}),
     logLevel,
     logTitles: config.logging.logTitles,
   };

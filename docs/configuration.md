@@ -3,7 +3,7 @@
 The aggregator reads two YAML files at startup:
 
 - **Config** (`CONFIG_PATH`, non-secret settings) — see [`config.example.yaml`](../config.example.yaml).
-- **Secrets** (`SECRETS_PATH`, client keys, grab secret, upstream API keys) — see [`secrets.example.yaml`](../secrets.example.yaml).
+- **Secrets** (`SECRETS_PATH`, client keys, grab secret, upstream API keys, optional `redisUrl`) — see [`secrets.example.yaml`](../secrets.example.yaml).
 
 Both files are mandatory and loaded once at startup; **there is no hot reload** — edit the files and restart the process/container. Every replica must mount identical contents.
 
@@ -63,6 +63,7 @@ The proxy should still preserve the `Host` header.
 | `dedupAcrossIndexers`             | boolean                                       | `false`                          | Default `false` deduplicates only within each indexer and keeps one result per release per indexer (matching native AIOStreams indexers; AIOStreams dedups across addons itself). Set `true` to collapse identical releases across indexers, keeping the lowest-`priority` indexer's item. Missing sizes never count as a duplicate title match.           |
 | `languageInference.enabled`       | boolean                                       | `false`                          | Opt-in title-based audio/subtitle language inference. When `true`, search items without an upstream `language` attribute get inferred Newznab `language`/`subs` attributes plus provenance attrs. Never overrides upstream attributes.                                                                                                                     |
 | `languageInference.minConfidence` | `high` or `medium`                            | `high`                           | Minimum confidence required to emit inferred attributes. `high` requires an anchor (movie year or TV `SxxExx`/`1x19`); `medium` also emits whole-title scans when no anchor exists.                                                                                                                                                                        |
+| `quotaDefaults`                   | optional `{ api?, nzb? }` partial quota map   | unset                            | Default `limit`, `reset`, `resetTime`, and `timezone` fields merged under each indexer's `quotas.<unit>`; indexer values win per field. Only units present under an indexer's `quotas` are enabled.                                                                                                                                                        |
 
 ### Proxy and User-Agent precedence
 
@@ -79,20 +80,21 @@ The inbound request's User-Agent is never forwarded upstream.
 
 Each entry is one upstream Newznab indexer. Names must be unique and non-empty.
 
-| Field              | Type                                                       | Default                        | Meaning                                                                                                                                                                       |
-| ------------------ | ---------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`             | non-empty string, unique                                   | required                       | Identifier used in logs, metrics labels, `sourceIndexerName`, grab tokens, and the secrets join.                                                                              |
-| `url`              | absolute `http`/`https` URL, no credentials/query/fragment | required                       | Upstream Newznab base URL. Only its origin (scheme, host, port) is used; upstream enclosure URLs must share this origin or a host in `grabHosts`.                             |
-| `apiPath`          | path starting with `/`, no `?`, `#`, or whitespace         | `/api`                         | Path appended to `url` for upstream queries.                                                                                                                                  |
-| `enabled`          | boolean                                                    | `true`                         | If `false`, the indexer is never queried and does not need an API key.                                                                                                        |
-| `timeoutMs`        | optional positive integer                                  | `aggregator.searchTimeoutMs`   | Per-indexer upstream timeout (search and grab).                                                                                                                               |
-| `userAgent`        | optional non-empty string                                  | `aggregator.upstreamUserAgent` | Per-indexer User-Agent override.                                                                                                                                              |
-| `proxyUrl`         | optional absolute `http`/`https` URL, or `""`              | inherit global                 | Per-indexer proxy override; `""` forces direct.                                                                                                                               |
-| `priority`         | integer                                                    | `100`                          | Lower wins. Selects the surviving item in deduplication and breaks exact-`pubDate` ties; does not reorder items with different dates.                                         |
-| `catMode`          | `passthrough` or `strip`                                   | `passthrough`                  | `strip` omits `cat` entirely and takes precedence over `catMap`.                                                                                                              |
-| `catMap`           | mapping of non-empty string to non-empty string            | unset                          | Maps each effective `cat` code to an upstream code; unmapped codes pass through unchanged.                                                                                    |
-| `grabHosts`        | list of bare hostnames (no scheme/port/path)               | `[]`                           | Extra exact hostnames trusted for enclosure URLs, grab tokens, and grab redirects in addition to `url`'s origin. Lowercased on load.                                          |
-| `maxUpstreamLimit` | optional positive integer                                  | `aggregator.maxResults`        | Caps the per-request upstream `limit` sent to this indexer (set to the indexer's advertised `limits max`, e.g. `100`). Extra pages request the same limit at the next offset. |
+| Field              | Type                                                       | Default                        | Meaning                                                                                                                                                                                                                                                                                                             |
+| ------------------ | ---------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`             | non-empty string, unique                                   | required                       | Identifier used in logs, metrics labels, `sourceIndexerName`, grab tokens, and the secrets join.                                                                                                                                                                                                                    |
+| `url`              | absolute `http`/`https` URL, no credentials/query/fragment | required                       | Upstream Newznab base URL. Only its origin (scheme, host, port) is used; upstream enclosure URLs must share this origin or a host in `grabHosts`.                                                                                                                                                                   |
+| `apiPath`          | path starting with `/`, no `?`, `#`, or whitespace         | `/api`                         | Path appended to `url` for upstream queries.                                                                                                                                                                                                                                                                        |
+| `enabled`          | boolean                                                    | `true`                         | If `false`, the indexer is never queried and does not need an API key.                                                                                                                                                                                                                                              |
+| `timeoutMs`        | optional positive integer                                  | `aggregator.searchTimeoutMs`   | Per-indexer upstream timeout (search and grab).                                                                                                                                                                                                                                                                     |
+| `userAgent`        | optional non-empty string                                  | `aggregator.upstreamUserAgent` | Per-indexer User-Agent override.                                                                                                                                                                                                                                                                                    |
+| `proxyUrl`         | optional absolute `http`/`https` URL, or `""`              | inherit global                 | Per-indexer proxy override; `""` forces direct.                                                                                                                                                                                                                                                                     |
+| `priority`         | integer                                                    | `100`                          | Lower wins. Selects the surviving item in deduplication and breaks exact-`pubDate` ties; does not reorder items with different dates.                                                                                                                                                                               |
+| `catMode`          | `passthrough` or `strip`                                   | `passthrough`                  | `strip` omits `cat` entirely and takes precedence over `catMap`.                                                                                                                                                                                                                                                    |
+| `catMap`           | mapping of non-empty string to non-empty string            | unset                          | Maps each effective `cat` code to an upstream code; unmapped codes pass through unchanged.                                                                                                                                                                                                                          |
+| `grabHosts`        | list of bare hostnames (no scheme/port/path)               | `[]`                           | Extra exact hostnames trusted for enclosure URLs, grab tokens, and grab redirects in addition to `url`'s origin. Lowercased on load.                                                                                                                                                                                |
+| `maxUpstreamLimit` | optional positive integer                                  | `aggregator.maxResults`        | Caps the per-request upstream `limit` sent to this indexer (set to the indexer's advertised `limits max`, e.g. `100`). Extra pages request the same limit at the next offset.                                                                                                                                       |
+| `quotas`           | optional `{ api?, nzb? }` quota map                        | unset                          | Daily quota configuration per unit: `api` counts upstream search page requests, `nzb` counts upstream grab fetches. Fields: `limit` (integer ≥ 1), `reset` (`daily`), `resetTime` (`HH:MM`), `timezone` (IANA, default `UTC`). Enabled quotas require `redisUrl` in secrets. See [Indexer quotas](#indexer-quotas). |
 
 ## Example `config.yaml`
 
@@ -206,15 +208,49 @@ indexers:
 
 ### Secrets reference
 
-| Field            | Type                                | Meaning                                                                                                                                                                        |
-| ---------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `auth.apiKeys[]` | non-empty list of non-empty strings | Client API keys accepted on `/api` via `apikey` query parameter or `X-Api-Key` header. These are the keys AIOStreams users configure.                                          |
-| `grabSecret`     | string, at least 32 characters      | HMAC-SHA256 key for stateless grab tokens. Generate with `openssl rand -base64 48`. Must be identical across all replicas. Rotating it invalidates all outstanding grab links. |
-| `indexers[]`     | list of `{ name, apiKey }`          | Upstream API keys joined to config `indexers` by `name`. Enabled indexers must have a non-empty key; unknown names are ignored.                                                |
+| Field            | Type                                   | Meaning                                                                                                                                                                        |
+| ---------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `auth.apiKeys[]` | non-empty list of non-empty strings    | Client API keys accepted on `/api` via `apikey` query parameter or `X-Api-Key` header. These are the keys AIOStreams users configure.                                          |
+| `grabSecret`     | string, at least 32 characters         | HMAC-SHA256 key for stateless grab tokens. Generate with `openssl rand -base64 48`. Must be identical across all replicas. Rotating it invalidates all outstanding grab links. |
+| `indexers[]`     | list of `{ name, apiKey }`             | Upstream API keys joined to config `indexers` by `name`. Enabled indexers must have a non-empty key; unknown names are ignored.                                                |
+| `redisUrl`       | optional `redis://` or `rediss://` URL | Shared Redis URL for quota counters. Required when any enabled indexer configures `quotas`; optional/ignored without quotas. Never logged or exposed.                          |
 
 Client key authentication: the `apikey` query parameter is authoritative when present (a wrong query key does not fall back to `X-Api-Key`). Keys are compared in constant time. Rotating a client key requires restarting the aggregator and updating AIOStreams (existing enclosure links embed the old key and stop authenticating).
 
 Secrets are never written to logs, error messages, metrics labels, HTTP responses, or health endpoints. Errors name settings or indexer names, never values. Proxy URLs (including credentials) are never logged.
+
+## Indexer quotas
+
+Optional per-indexer daily quotas for API search-page requests (`api`) and NZB grab downloads (`nzb`). Quota usage is tracked in Redis so it survives restarts and is shared by replicas. See [`docs/diagrams/quota-reservation-sequence.svg`](diagrams/quota-reservation-sequence.svg) for the reservation flow and [`docs/diagrams/quota-lifecycle.svg`](diagrams/quota-lifecycle.svg) for the available → exhausted → reset lifecycle.
+
+```yaml
+aggregator:
+  quotaDefaults:
+    api: { limit: 1000, reset: daily, resetTime: "00:00", timezone: "UTC" }
+    nzb: { limit: 500, reset: daily, resetTime: "00:00", timezone: "UTC" }
+indexers:
+  - name: althub
+    url: https://api.althub.co.za
+    quotas:
+      api: { limit: 1000, reset: daily, resetTime: "00:00", timezone: "Africa/Johannesburg" }
+      nzb: { limit: 500, reset: daily, resetTime: "00:00", timezone: "Africa/Johannesburg" }
+```
+
+```yaml
+# secrets.yaml
+redisUrl: redis://redis.aiostreams-nzb-aggregator.svc:6379/0
+```
+
+Rules:
+
+- `quotas` is optional per indexer and each unit (`api`, `nzb`) is optional. Only units explicitly present under an indexer's `quotas` are enabled; an indexer without `quotas` is never rate-limited by the aggregator even when `quotaDefaults` is set.
+- Each present unit merges field by field: indexer value, then `aggregator.quotaDefaults.<unit>`, then the default `timezone: "UTC"`. `limit` (integer ≥ 1), `reset` (currently only `daily`), and `resetTime` (`HH:MM`, `00:00`–`23:59`) must resolve; `timezone` must be a valid IANA name and is used for the daily reset wall-clock time, including across DST transitions (23 h/25 h days and 30-minute DST zones).
+- **Any enabled indexer with quotas requires `redisUrl` in secrets**; startup fails with a `ConfigError` naming `redisUrl` otherwise. Disabled indexers may carry quotas without Redis. No quotas anywhere means no Redis connection and the previous fully stateless runtime.
+- **Behaviour:** before dispatch, search reserves one `api` unit per upstream page (including paging pages) and grab reserves one `nzb` unit per grab. A denied page 1 makes that indexer `skipped` with `reason: "quota_api"` (no upstream call, no request metric); a denied page 2+ keeps earlier pages and marks the indexer `partial` with `reason: "quota_api"`. A denied grab returns **HTTP 200** with `Content-Type: application/xml` and Newznab `<error code="900" description="Indexer quota exceeded (nzb); resets at 2027-01-01T00:00:00+02:00"/>` (reset time in the quota's timezone). Exhausted indexers remain enabled for `t=caps` and are skipped only at request time.
+- **In-band sync:** an upstream Newznab `<error>` with code `429` or a quota-limit description (request/api/daily/download/nzb/query/rate limit reached/exceeded, quota exceeded/exhausted) or an HTTP 429 marks the unit exhausted for the current window and classifies the outcome as `quota_exhausted` instead of `invalid_response`. Search targets `api`; grab targets `nzb` when the description mentions `nzb`/`download`, otherwise `api`.
+- **Automatic reset:** at `resetTime` in the configured timezone the window start changes, a new Redis counter key is used (previous keys expire via TTL), usage restarts at 0, and the indexer is automatically re-enabled with an `indexer quota available` info log. Config is never rewritten.
+- **Fail-open:** if Redis is down, slow, or errors (500 ms per-operation timeout), searches and grabs still proceed uncounted; `aggregator_quota_store_up` becomes 0, `aggregator_quota_store_errors_total{op}` increments, and one warning is logged per outage transition (with recovery logged once). See [`troubleshooting.md`](troubleshooting.md#indexer-quota-exceeded).
+- **Shared-key headroom:** if other tools or deployments use the same upstream API key, local counters cannot see their usage. Set `limit` slightly below the real cap (for example 5–10% lower, or `950` for a `1000` cap) so the aggregator stops before the upstream hard limit is hit; in-band errors still mark the window exhausted.
 
 ## Category handling
 
@@ -281,6 +317,7 @@ The process logs `startup failed` and exits with code 1 **before binding any por
 - `PORT` is not an integer from 1 to 65535, `logging.level`/`LOG_LEVEL` is not `debug|info|warn|error`, or `logging.logTitles` is not a boolean.
 - `aggregator.languageInference.enabled` is not a boolean or `aggregator.languageInference.minConfidence` is not `high` or `medium`.
 - `aggregator.maxUpstreamPages` is not an integer from 1 to 3, or `aggregator.pagingBudgetMs` is not a positive integer.
+- Quota fields are invalid (`limit` not an integer ≥ 1, `reset` not `daily`, `resetTime` not `HH:MM`, invalid `timezone`), a configured unit cannot resolve required fields from `quotas`/`quotaDefaults`, `redisUrl` is not a `redis://`/`rediss://` URL, or an enabled indexer configures quotas without `redisUrl` in secrets.
 
 ## Search forwarding, merging and enclosure validation
 

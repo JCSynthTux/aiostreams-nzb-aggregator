@@ -12,7 +12,7 @@ import {
   validateHost,
   warnIfPublicBaseUrlUnset,
 } from "./config";
-import { createLogger, logRequest, type WritableSink } from "./logger";
+import { createLogger, logRequest, sanitizeUpstreamDetail, type WritableSink } from "./logger";
 
 const CLIENT_KEY = "client-key-super-secret-1";
 const GRAB_SECRET = "grab-secret-that-is-at-least-32-characters-long";
@@ -903,4 +903,212 @@ test("RuntimeConfig type exposes expected shape", () => {
     loadRuntimeConfig(env),
   ) satisfies RuntimeConfig;
   expect(config.indexers[0].catMode).toBe("passthrough");
+});
+
+const REDIS_URL = "redis://user:redis-secret@redis.example:6379/0";
+
+test("quotaDefaults merge under per-indexer quotas with indexer fields winning", () => {
+  const config = withFixture(
+    {
+      config: baseConfig({
+        aggregator: {
+          quotaDefaults: {
+            api: { limit: 1000, reset: "daily", resetTime: "00:00", timezone: "UTC" },
+            nzb: { limit: 500, reset: "daily", resetTime: "00:00", timezone: "UTC" },
+          },
+        },
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            quotas: {
+              api: { resetTime: "04:30", timezone: "Africa/Johannesburg" },
+              nzb: { limit: 200 },
+            },
+          },
+          { name: "beta", url: "https://beta.example" },
+        ],
+      }),
+      secrets: baseSecrets({
+        redisUrl: REDIS_URL,
+        indexers: [
+          { name: "alpha", apiKey: UPSTREAM_KEY },
+          { name: "beta", apiKey: "upstream-beta-key" },
+        ],
+      }),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+
+  expect(config.redisUrl).toBe(REDIS_URL);
+  expect(config.indexers[0].quotas).toEqual({
+    api: { limit: 1000, reset: "daily", resetTime: "04:30", timezone: "Africa/Johannesburg" },
+    nzb: { limit: 200, reset: "daily", resetTime: "00:00", timezone: "UTC" },
+  });
+  expect(config.indexers[1].quotas).toBeUndefined();
+});
+
+test("quota unit timezone defaults to UTC when omitted", () => {
+  const config = withFixture(
+    {
+      config: baseConfig({
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            quotas: { api: { limit: 10, reset: "daily", resetTime: "01:15" } },
+          },
+        ],
+      }),
+      secrets: baseSecrets({ redisUrl: "rediss://redis.example:6380/1" }),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(config.indexers[0].quotas?.api).toEqual({
+    limit: 10,
+    reset: "daily",
+    resetTime: "01:15",
+    timezone: "UTC",
+  });
+});
+
+test("disabled indexers with quotas do not require redisUrl", () => {
+  const config = withFixture(
+    {
+      config: baseConfig({
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            enabled: false,
+            quotas: { api: { limit: 10, reset: "daily", resetTime: "00:00" } },
+          },
+        ],
+      }),
+      secrets: baseSecrets({ indexers: [] }),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(config.redisUrl).toBeUndefined();
+  expect(config.indexers[0].quotas?.api?.limit).toBe(10);
+});
+
+test("enabled quotas require redisUrl in secrets without leaking secret values", () => {
+  withFixture(
+    {
+      config: baseConfig({
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            quotas: { api: { limit: 10, reset: "daily", resetTime: "00:00" } },
+          },
+        ],
+      }),
+      secrets: baseSecrets(),
+    },
+    (env) => {
+      const error = expectConfigError(
+        () => loadRuntimeConfig(env),
+        [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+      );
+      expect(error.message).toContain("redisUrl");
+    },
+  );
+});
+
+test("invalid quota values and incomplete units are rejected", () => {
+  const cases: Array<{ quotas: unknown; quotaDefaults?: unknown; field: string }> = [
+    { quotas: { api: { limit: 0, reset: "daily", resetTime: "00:00" } }, field: "limit" },
+    { quotas: { api: { limit: -1, reset: "daily", resetTime: "00:00" } }, field: "limit" },
+    { quotas: { api: { limit: 1.5, reset: "daily", resetTime: "00:00" } }, field: "limit" },
+    { quotas: { api: { limit: 10, reset: "hourly", resetTime: "00:00" } }, field: "reset" },
+    { quotas: { api: { limit: 10, reset: "daily", resetTime: "24:00" } }, field: "resetTime" },
+    { quotas: { api: { limit: 10, reset: "daily", resetTime: "4:30" } }, field: "resetTime" },
+    {
+      quotas: { api: { limit: 10, reset: "daily", resetTime: "00:00", timezone: "Mars/Base" } },
+      field: "timezone",
+    },
+    { quotas: { api: {} }, field: "limit" },
+    {
+      quotas: { nzb: { reset: "daily", resetTime: "00:00" } },
+      quotaDefaults: { api: { limit: 5 }, nzb: { resetTime: "00:00" } },
+      field: "limit",
+    },
+  ];
+  for (const testCase of cases) {
+    withFixture(
+      {
+        config: baseConfig({
+          ...(testCase.quotaDefaults !== undefined
+            ? { aggregator: { quotaDefaults: testCase.quotaDefaults } }
+            : {}),
+          indexers: [{ name: "alpha", url: "https://alpha.example", quotas: testCase.quotas }],
+        }),
+        secrets: baseSecrets({ redisUrl: REDIS_URL }),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY, REDIS_URL],
+        );
+        expect(error.message.toLowerCase()).toContain(testCase.field.toLowerCase());
+      },
+    );
+  }
+});
+
+test("invalid redisUrl schemes are rejected without leaking the value", () => {
+  for (const badUrl of ["http://redis.example:6379/0", "redis://", "not-a-url", ""]) {
+    withFixture(
+      {
+        config: baseConfig(),
+        secrets: baseSecrets({ redisUrl: badUrl }),
+      },
+      (env) => {
+        const forbidden = [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY];
+        if (badUrl.length > 0 && badUrl !== "redis://") {
+          forbidden.push(badUrl);
+        }
+        const error = expectConfigError(() => loadRuntimeConfig(env), forbidden);
+        expect(error.message).toContain("redisUrl");
+      },
+    );
+  }
+});
+
+test("redisUrl and quota configuration stay out of warnings and sanitized details", () => {
+  const { logger, warnings } = captureLogger();
+  const config = withFixture(
+    {
+      config: baseConfig({
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            quotas: { api: { limit: 10, reset: "daily", resetTime: "00:00" } },
+          },
+        ],
+      }),
+      secrets: baseSecrets({ redisUrl: REDIS_URL }),
+    },
+    (env) => loadRuntimeConfig(env, logger),
+  );
+  expect(config.redisUrl).toBe(REDIS_URL);
+  expect(warnings.length).toBeGreaterThan(0);
+  expect(JSON.stringify(warnings)).not.toContain(REDIS_URL);
+  expect(JSON.stringify(warnings)).not.toContain("redis-secret");
+
+  const sanitized = sanitizeUpstreamDetail(`failed to connect ${REDIS_URL}`, [REDIS_URL]);
+  expect(sanitized).not.toContain(REDIS_URL);
+  expect(sanitized).not.toContain("redis-secret");
+  expect(sanitizeUpstreamDetail("failed redis://host:6379/0")).not.toContain("redis://");
+});
+
+test("no quotas anywhere leaves runtime config stateless with no redis URL", () => {
+  const config = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  );
+  expect(config.redisUrl).toBeUndefined();
+  expect(config.indexers[0].quotas).toBeUndefined();
 });

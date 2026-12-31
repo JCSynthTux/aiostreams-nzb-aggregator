@@ -334,3 +334,60 @@ test("gauge supports set and decrement below zero like Prometheus gauges", () =>
   gauge.inc(["a"], 4);
   expect(registry.get("g", ["a"])).toBe(7);
 });
+
+test("quota metrics preregister configured units and quota store health", () => {
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry, {
+    indexers: ["alpha"],
+    quotas: [
+      { indexer: "alpha", unit: "api" },
+      { indexer: "alpha", unit: "nzb" },
+    ],
+    quotaStore: true,
+  });
+  const rendered = registry.render();
+  for (const unit of ["api", "nzb"]) {
+    expect(rendered).toContain(`aggregator_indexer_quota_limit{indexer="alpha",unit="${unit}"} 0`);
+    expect(rendered).toContain(`aggregator_indexer_quota_used{indexer="alpha",unit="${unit}"} 0`);
+    expect(rendered).toContain(
+      `aggregator_indexer_quota_exhausted{indexer="alpha",unit="${unit}"} 0`,
+    );
+    expect(rendered).toContain(
+      `aggregator_indexer_quota_resets_at_seconds{indexer="alpha",unit="${unit}"} 0`,
+    );
+  }
+  expect(rendered).toContain("aggregator_quota_store_up 0");
+  for (const op of ["reserve", "mark", "refresh"]) {
+    expect(rendered).toContain(`aggregator_quota_store_errors_total{op="${op}"} 0`);
+  }
+
+  metrics.indexerQuotaLimit.set("alpha", "api", 100);
+  metrics.indexerQuotaUsed.set("alpha", "api", 42);
+  metrics.indexerQuotaExhausted.set("alpha", "api", 1);
+  metrics.indexerQuotaResetsAtSeconds.set("alpha", "api", 1800000000);
+  metrics.quotaStoreUp.set(0);
+  metrics.quotaStoreErrorsTotal.inc("reserve");
+  const updated = registry.render();
+  expect(updated).toContain('aggregator_indexer_quota_limit{indexer="alpha",unit="api"} 100');
+  expect(updated).toContain('aggregator_indexer_quota_used{indexer="alpha",unit="api"} 42');
+  expect(updated).toContain('aggregator_indexer_quota_exhausted{indexer="alpha",unit="api"} 1');
+  expect(updated).toContain(
+    'aggregator_indexer_quota_resets_at_seconds{indexer="alpha",unit="api"} 1800000000',
+  );
+  expect(updated).toContain("aggregator_quota_store_up 0");
+  expect(updated).toContain('aggregator_quota_store_errors_total{op="reserve"} 1');
+});
+
+test("quota store metrics are absent when quotas are not configured and helpers validate enums", () => {
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry);
+  const rendered = registry.render();
+  expect(rendered).not.toContain("aggregator_quota_store_up");
+  expect(rendered).not.toContain("aggregator_quota_store_errors_total");
+  // No-op helpers must not throw when quota store metrics are not registered.
+  metrics.quotaStoreUp.set(0);
+  metrics.quotaStoreErrorsTotal.inc("reserve");
+  expect(() => metrics.indexerQuotaUsed.set("alpha", "other" as "api", 1)).toThrow();
+  const withStore = createAggregatorMetrics(registry, { quotaStore: true });
+  expect(() => withStore.quotaStoreErrorsTotal.inc("other" as "reserve")).toThrow();
+});

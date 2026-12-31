@@ -2,7 +2,9 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { ResolvedIndexer, RuntimeConfig } from "./config";
 import { type Logger, sanitizeUpstreamDetail } from "./logger";
 import type { AggregatorMetrics, UpstreamErrorReason } from "./metrics";
-import { errorXml } from "./newznab";
+import { errorXml, isQuotaExhaustedNewznabError, parseNewznabErrorXml } from "./newznab";
+import type { QuotaDecision, QuotaManager } from "./quota";
+import { formatInTimezone, type QuotaUnit } from "./quota-window";
 import {
   followRedirectsSafe,
   isTrustedUpstreamUrl,
@@ -49,6 +51,8 @@ export interface GrabServiceDeps {
   metrics: AggregatorMetrics;
   logger: Logger;
   upstream: UpstreamClient;
+  /** Optional quota manager; absent when no quotas are configured. */
+  quotas?: QuotaManager;
   /** Returns milliseconds since the Unix epoch. */
   now?: () => number;
 }
@@ -131,6 +135,159 @@ export function sanitizeFilename(input: string | undefined): string {
   return candidate;
 }
 
+const GRAB_ERROR_XML_CAP_BYTES = 64 * 1024;
+const GRAB_PEEK_MAX_BYTES = 16 * 1024;
+
+type GrabBodyClassification =
+  | { kind: "error"; code: string; description: string }
+  | { kind: "stream"; body: ReadableStream<Uint8Array> };
+
+async function classifyGrabBody(body: ReadableStream<Uint8Array>): Promise<GrabBodyClassification> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  const decoder = new TextDecoder();
+  let text = "";
+
+  const decodeAll = (): string => {
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  };
+
+  const rebuild = (): ReadableStream<Uint8Array> => {
+    let index = 0;
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          if (index < chunks.length) {
+            controller.enqueue(chunks[index]);
+            index += 1;
+            return;
+          }
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (error) {
+          controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        try {
+          await reader.cancel(reason);
+        } catch {
+          // Ignore cancel errors on an already errored stream.
+        }
+      },
+    });
+  };
+
+  const classifyPrefix = (): "need-more" | "other" | "error" => {
+    let stripped = text.replace(/^\uFEFF?[\s\uFEFF]*/u, "");
+    if (stripped.length === 0) {
+      return "need-more";
+    }
+    if (stripped.startsWith("<?xml")) {
+      const end = stripped.indexOf("?>");
+      if (end < 0) {
+        return stripped.length > 200 ? "other" : "need-more";
+      }
+      stripped = stripped.slice(end + 2).replace(/^[\s\uFEFF]*/u, "");
+      if (stripped.length === 0) {
+        return "need-more";
+      }
+    } else if ("<?xml".startsWith(stripped)) {
+      return "need-more";
+    }
+    if (stripped.startsWith("<error")) {
+      if (stripped.length < "<error".length) {
+        return "need-more";
+      }
+      if (/^<error\b[^>]*\/>/iu.test(stripped) || /<\/error\s*>/iu.test(stripped)) {
+        return "error";
+      }
+      return totalBytes > GRAB_ERROR_XML_CAP_BYTES ? "other" : "need-more";
+    }
+    if ("<error".startsWith(stripped) && stripped.length < "<error".length) {
+      return "need-more";
+    }
+    return "other";
+  };
+
+  const tryError = (): GrabBodyClassification | undefined => {
+    const parsed = parseNewznabErrorXml(decodeAll());
+    if (parsed) {
+      return { kind: "error", ...parsed };
+    }
+    return undefined;
+  };
+
+  while (true) {
+    const decision = classifyPrefix();
+    if (decision === "other") {
+      return { kind: "stream", body: rebuild() };
+    }
+    if (decision === "error" || totalBytes > GRAB_ERROR_XML_CAP_BYTES) {
+      const parsed = tryError();
+      if (parsed) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors on the already-complete error body.
+        }
+        return parsed;
+      }
+      return { kind: "stream", body: rebuild() };
+    }
+
+    const { done, value } = await reader.read();
+    if (done) {
+      const parsed = tryError();
+      if (parsed) {
+        return parsed;
+      }
+      return { kind: "stream", body: rebuild() };
+    }
+    chunks.push(value);
+    totalBytes += value.byteLength;
+    text += decoder.decode(value, { stream: true });
+    if (totalBytes > GRAB_PEEK_MAX_BYTES && classifyPrefix() === "need-more") {
+      const parsed = tryError();
+      if (parsed) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors on the already-complete error body.
+        }
+        return parsed;
+      }
+      return { kind: "stream", body: rebuild() };
+    }
+  }
+}
+
+function resolveInBandQuotaUnit(description: string): QuotaUnit {
+  if (/\b(?:nzb|download)\b/iu.test(description)) {
+    return "nzb";
+  }
+  return "api";
+}
+
+function quotaExceededDescription(unit: QuotaUnit, decision: QuotaDecision | null): string {
+  if (decision !== null) {
+    const resetsAt = formatInTimezone(decision.resetsAt, decision.timezone);
+    return `Indexer quota exceeded (${unit}); resets at ${resetsAt}`;
+  }
+  return `Indexer quota exceeded (${unit})`;
+}
+
 function deriveFilename(headers: Headers, finalUrl: URL): string {
   const fromHeader = extractContentDispositionFilename(headers.get("content-disposition"));
   if (fromHeader !== undefined && fromHeader.trim().length > 0) {
@@ -149,7 +306,7 @@ function deriveFilename(headers: Headers, finalUrl: URL): string {
 }
 
 export function createGrabService(deps: GrabServiceDeps): GrabService {
-  const { config, metrics, logger, upstream } = deps;
+  const { config, metrics, logger, upstream, quotas } = deps;
   const nowMs = (): number => (deps.now ? deps.now() : Date.now());
 
   const signTarget = (input: { indexer: ResolvedIndexer; url: string | URL }): string => {
@@ -287,6 +444,24 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
     const { indexer, url } = verified;
     const startedAt = Date.now();
 
+    if (quotas) {
+      const reservation = await quotas.reserve(indexer.name, "nzb");
+      if (reservation !== null && !reservation.allowed) {
+        logger.warn("indexer quota exceeded", {
+          indexer: indexer.name,
+          unit: reservation.unit,
+          used: reservation.used,
+          limit: reservation.limit,
+          resetsAt: reservation.resetsAt,
+        });
+        return {
+          ok: false,
+          status: 200,
+          errorXml: errorXml(900, quotaExceededDescription(reservation.unit, reservation)),
+        };
+      }
+    }
+
     try {
       const { response, url: finalUrl } = await followRedirectsSafe(url, indexer, {
         max: 3,
@@ -312,6 +487,60 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
         };
       }
 
+      const classified = await classifyGrabBody(response.body);
+      if (classified.kind === "error") {
+        const { code, description } = classified;
+        if (isQuotaExhaustedNewznabError(code, description)) {
+          const unit = resolveInBandQuotaUnit(description);
+          const decision = quotas ? await quotas.markExhausted(indexer.name, unit) : null;
+          metrics.indexerErrorsTotal.inc(indexer.name, "quota_exhausted");
+          logger.warn("upstream quota exhausted", {
+            indexer: indexer.name,
+            reason: "quota_exhausted",
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            upstreamCode: code,
+            upstreamDescription: sanitizeUpstreamDetail(description, [indexer.apiKey]),
+            ...(decision !== null
+              ? {
+                  quota: {
+                    unit: decision.unit,
+                    used: decision.used,
+                    limit: decision.limit,
+                  },
+                }
+              : {}),
+          });
+          return {
+            ok: false,
+            status: 200,
+            errorXml: errorXml(900, quotaExceededDescription(decision?.unit ?? unit, decision)),
+          };
+        }
+        const safeDescription = sanitizeUpstreamDetail(description, [indexer.apiKey]);
+        metrics.indexerErrorsTotal.inc(indexer.name, "invalid_response");
+        logger.warn("grab failed", {
+          indexer: indexer.name,
+          reason: "invalid_response",
+          status: response.status,
+          contentType: response.headers.get("content-type"),
+          bodyBytes: 0,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          upstreamCode: code,
+          detail: sanitizeUpstreamDetail(
+            `Newznab error ${code}: ${safeDescription}`,
+            [indexer.apiKey],
+            200,
+          ),
+        });
+        return {
+          ok: false,
+          status: 500,
+          errorXml: errorXml(900, "Upstream grab failed"),
+        };
+      }
+
       metrics.grabsTotal.inc(indexer.name);
       metrics.grabDurationSeconds.observe(
         indexer.name,
@@ -326,9 +555,40 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
           "Content-Type": "application/x-nzb",
           "Content-Disposition": `attachment; filename="${filename}"`,
         },
-        body: response.body,
+        body: classified.body,
       };
     } catch (error) {
+      if (
+        error instanceof UpstreamError &&
+        error.reason === "http_status" &&
+        error.status === 429
+      ) {
+        const unit = resolveInBandQuotaUnit("HTTP 429");
+        const decision = quotas ? await quotas.markExhausted(indexer.name, unit) : null;
+        logger.warn("upstream quota exhausted", {
+          indexer: indexer.name,
+          reason: "quota_exhausted",
+          status: 429,
+          contentType: error.contentType ?? null,
+          elapsedMs: error.durationMs ?? Math.max(0, Date.now() - startedAt),
+          upstreamCode: "429",
+          upstreamDescription: "HTTP 429 Too Many Requests",
+          ...(decision !== null
+            ? {
+                quota: {
+                  unit: decision.unit,
+                  used: decision.used,
+                  limit: decision.limit,
+                },
+              }
+            : {}),
+        });
+        return {
+          ok: false,
+          status: 200,
+          errorXml: errorXml(900, quotaExceededDescription(decision?.unit ?? unit, decision)),
+        };
+      }
       let reason: UpstreamErrorReason = "network";
       if (error instanceof RedirectError) {
         reason = "invalid_response";

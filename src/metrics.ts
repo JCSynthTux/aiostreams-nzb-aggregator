@@ -1,3 +1,5 @@
+import type { QuotaUnit } from "./quota-window";
+
 export type LabelValues = Record<string, string> | readonly string[];
 
 export interface CounterHandle {
@@ -327,8 +329,25 @@ export const UPSTREAM_ERROR_REASONS = [
   "network",
   "http_status",
   "invalid_response",
+  "quota_exhausted",
 ] as const;
 export type UpstreamErrorReason = (typeof UPSTREAM_ERROR_REASONS)[number];
+
+export const QUOTA_STORE_OPS = ["reserve", "mark", "refresh"] as const;
+export type QuotaStoreOp = (typeof QUOTA_STORE_OPS)[number];
+export const QUOTA_UNITS = ["api", "nzb"] as const;
+
+function assertQuotaUnit(value: string): asserts value is QuotaUnit {
+  if (!(QUOTA_UNITS as readonly string[]).includes(value)) {
+    throw new Error(`Unknown quota unit: ${String(value)}`);
+  }
+}
+
+function assertQuotaStoreOp(value: string): asserts value is QuotaStoreOp {
+  if (!(QUOTA_STORE_OPS as readonly string[]).includes(value)) {
+    throw new Error(`Unknown quota store op: ${String(value)}`);
+  }
+}
 
 function assertUpstreamStatus(value: string): asserts value is UpstreamStatus {
   if (!(UPSTREAM_STATUSES as readonly string[]).includes(value)) {
@@ -371,6 +390,29 @@ export interface AggregatorMetrics {
   searchDurationSeconds: {
     observe(seconds: number): void;
   };
+  indexerQuotaLimit: {
+    set(indexer: string, unit: QuotaUnit, value: number): void;
+  };
+  indexerQuotaUsed: {
+    set(indexer: string, unit: QuotaUnit, value: number): void;
+  };
+  indexerQuotaExhausted: {
+    set(indexer: string, unit: QuotaUnit, value: number): void;
+  };
+  indexerQuotaResetsAtSeconds: {
+    set(indexer: string, unit: QuotaUnit, value: number): void;
+  };
+  quotaStoreUp: {
+    set(value: number): void;
+  };
+  quotaStoreErrorsTotal: {
+    inc(op: QuotaStoreOp): void;
+  };
+}
+
+export interface AggregatorMetricsQuotaTarget {
+  indexer: string;
+  unit: QuotaUnit;
 }
 
 export interface AggregatorMetricsOptions {
@@ -380,6 +422,10 @@ export interface AggregatorMetricsOptions {
    * series on a fresh process instead of gaps until first traffic.
    */
   indexers?: readonly string[];
+  /** Configured (indexer, unit) quota combinations to pre-register. */
+  quotas?: readonly AggregatorMetricsQuotaTarget[];
+  /** Register quota-store health/error metrics; true when quotas are configured. */
+  quotaStore?: boolean;
 }
 
 export function createAggregatorMetrics(
@@ -430,10 +476,48 @@ export function createAggregatorMetrics(
     [],
     DEFAULT_HISTOGRAM_BUCKETS,
   );
+  const indexerQuotaLimit = registry.gauge(
+    "aggregator_indexer_quota_limit",
+    "Configured per-window quota limit by indexer and unit.",
+    ["indexer", "unit"],
+  );
+  const indexerQuotaUsed = registry.gauge(
+    "aggregator_indexer_quota_used",
+    "Quota units consumed in the current window by indexer and unit.",
+    ["indexer", "unit"],
+  );
+  const indexerQuotaExhausted = registry.gauge(
+    "aggregator_indexer_quota_exhausted",
+    "Whether the indexer quota is exhausted (1) or available (0) by indexer and unit.",
+    ["indexer", "unit"],
+  );
+  const indexerQuotaResetsAtSeconds = registry.gauge(
+    "aggregator_indexer_quota_resets_at_seconds",
+    "Unix timestamp when the current quota window resets by indexer and unit.",
+    ["indexer", "unit"],
+  );
+  const quotaStoreUp = options.quotaStore
+    ? registry.gauge(
+        "aggregator_quota_store_up",
+        "Whether the quota store is reachable (1) or failing open (0).",
+      )
+    : undefined;
+  const quotaStoreErrors = options.quotaStore
+    ? registry.counter(
+        "aggregator_quota_store_errors_total",
+        "Total quota store operation failures by operation.",
+        ["op"],
+      )
+    : undefined;
 
   // Unlabeled histograms are created with a zero series at registration, but
   // call preregister explicitly so the lifecycle stays obvious and covered.
   searchDuration.preregister();
+  if (quotaStoreErrors) {
+    for (const op of QUOTA_STORE_OPS) {
+      quotaStoreErrors.preregister([op]);
+    }
+  }
 
   for (const indexer of options.indexers ?? []) {
     indexerRequestDuration.preregister([indexer]);
@@ -447,6 +531,14 @@ export function createAggregatorMetrics(
     for (const reason of UPSTREAM_ERROR_REASONS) {
       indexerErrors.preregister([indexer, reason]);
     }
+  }
+
+  for (const target of options.quotas ?? []) {
+    assertQuotaUnit(target.unit);
+    indexerQuotaLimit.preregister([target.indexer, target.unit]);
+    indexerQuotaUsed.preregister([target.indexer, target.unit]);
+    indexerQuotaExhausted.preregister([target.indexer, target.unit]);
+    indexerQuotaResetsAtSeconds.preregister([target.indexer, target.unit]);
   }
 
   return {
@@ -498,6 +590,44 @@ export function createAggregatorMetrics(
     searchDurationSeconds: {
       observe(seconds: number): void {
         searchDuration.observe(seconds);
+      },
+    },
+    indexerQuotaLimit: {
+      set(indexer: string, unit: QuotaUnit, value: number): void {
+        assertQuotaUnit(unit);
+        indexerQuotaLimit.set(value, [indexer, unit]);
+      },
+    },
+    indexerQuotaUsed: {
+      set(indexer: string, unit: QuotaUnit, value: number): void {
+        assertQuotaUnit(unit);
+        indexerQuotaUsed.set(value, [indexer, unit]);
+      },
+    },
+    indexerQuotaExhausted: {
+      set(indexer: string, unit: QuotaUnit, value: number): void {
+        assertQuotaUnit(unit);
+        indexerQuotaExhausted.set(value, [indexer, unit]);
+      },
+    },
+    indexerQuotaResetsAtSeconds: {
+      set(indexer: string, unit: QuotaUnit, value: number): void {
+        assertQuotaUnit(unit);
+        indexerQuotaResetsAtSeconds.set(value, [indexer, unit]);
+      },
+    },
+    quotaStoreUp: {
+      set(value: number): void {
+        quotaStoreUp?.set(value);
+      },
+    },
+    quotaStoreErrorsTotal: {
+      inc(op: QuotaStoreOp): void {
+        if (!quotaStoreErrors) {
+          return;
+        }
+        assertQuotaStoreOp(op);
+        quotaStoreErrors.inc([op]);
       },
     },
   };

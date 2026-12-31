@@ -77,7 +77,14 @@ function variableQueryText(query: Variable["query"]): string {
 
 function definedMetrics(): Set<string> {
   const registry = createRegistry();
-  createAggregatorMetrics(registry);
+  createAggregatorMetrics(registry, {
+    indexers: ["alpha"],
+    quotas: [
+      { indexer: "alpha", unit: "api" },
+      { indexer: "alpha", unit: "nzb" },
+    ],
+    quotaStore: true,
+  });
   const defined = new Set<string>();
   for (const line of registry.render().split("\n")) {
     const match = /^# TYPE (\S+) (\S+)$/.exec(line);
@@ -111,7 +118,7 @@ describe("Grafana dashboard", () => {
     expect(dashboard.schemaVersion).toBeGreaterThanOrEqual(39);
     expect(dashboard.refresh).toBe("30s");
     expect(dashboard.time).toEqual({ from: "now-6h", to: "now" });
-    expect(dashboard.panels.length).toBe(16);
+    expect(dashboard.panels.length).toBe(22);
 
     const variables = dashboard.templating.list;
     const datasource = variables.find((variable) => variable.type === "datasource");
@@ -139,6 +146,11 @@ describe("Grafana dashboard", () => {
     expect(indexer?.regex).toBe("/.*/");
 
     for (const panel of dashboard.panels) {
+      if (panel.type === "row") {
+        expect(panel.title).toBe("Quotas");
+        expect(panel.datasource).toBeUndefined();
+        continue;
+      }
       expect(panel.datasource).toEqual(expectedDatasource);
       expect(panel.targets?.length ?? 0).toBeGreaterThan(0);
       const isLatency = panel.title.toLowerCase().includes("latency");
@@ -157,7 +169,7 @@ describe("Grafana dashboard", () => {
     }
 
     const panelTypes = new Set(dashboard.panels.map((panel) => panel.type));
-    expect(panelTypes).toEqual(new Set(["stat", "timeseries", "bargauge", "table"]));
+    expect(panelTypes).toEqual(new Set(["row", "stat", "timeseries", "bargauge", "table"]));
   });
 
   test("every panel query references only metrics defined in src/metrics.ts", () => {
@@ -191,6 +203,11 @@ describe("Grafana dashboard", () => {
       "aggregator_active_upstream_requests",
       "aggregator_grabs_total",
       "aggregator_grab_duration_seconds_bucket",
+      "aggregator_indexer_quota_limit",
+      "aggregator_indexer_quota_used",
+      "aggregator_indexer_quota_exhausted",
+      "aggregator_indexer_quota_resets_at_seconds",
+      "aggregator_quota_store_up",
     ];
     for (const metric of requiredMetrics) {
       expect(allExprs).toContain(metric);

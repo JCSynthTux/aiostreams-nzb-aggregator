@@ -1,9 +1,16 @@
 import { expect, test } from "bun:test";
 import { capsMaxResults, DEFAULT_CATS, type ResolvedIndexer, type RuntimeConfig } from "./config";
 import { createGrabService } from "./grab";
-import { createLogger, type WritableSink } from "./logger";
-import { createAggregatorMetrics, createRegistry, type MetricsRegistry } from "./metrics";
+import { createLogger, type Logger, type WritableSink } from "./logger";
+import {
+  type AggregatorMetrics,
+  createAggregatorMetrics,
+  createRegistry,
+  type MetricsRegistry,
+} from "./metrics";
 import { type MappedItem, xmlEscape } from "./newznab";
+import { createQuotaManager, type QuotaManager, type QuotaTarget } from "./quota";
+import { createMemoryQuotaStore, createRedisQuotaStore, type QuotaStore } from "./quota-store";
 import {
   buildUpstreamQuery,
   buildUpstreamUrl,
@@ -2638,4 +2645,305 @@ test("caps max result computation uses achievable enabled paging depth", () => {
   expect(capsMaxResults(makeConfig(indexers, { maxResults: 500, maxUpstreamPages: 3 }))).toBe(500);
   expect(capsMaxResults(makeConfig(indexers, { maxResults: 1000, maxUpstreamPages: 1 }))).toBe(300);
   expect(capsMaxResults(makeConfig([], { maxResults: 1000, maxUpstreamPages: 2 }))).toBe(0);
+});
+
+interface QuotaSearchHarness extends Harness {
+  metrics: AggregatorMetrics;
+  quotas: QuotaManager;
+  store: QuotaStore;
+  logger: Logger;
+}
+
+function createQuotaSearchHarness(
+  config: RuntimeConfig,
+  targets: QuotaTarget[],
+  options: {
+    now?: () => number;
+    storeFactory?: (metrics: AggregatorMetrics, logger: Logger) => QuotaStore;
+  } = {},
+): QuotaSearchHarness {
+  let buffer = "";
+  const sink: WritableSink = {
+    write(chunk: string) {
+      buffer += chunk;
+      return true;
+    },
+  };
+  const logger = createLogger("debug", sink);
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry, {
+    indexers: config.indexers.map((indexer) => indexer.name),
+    quotas: targets.map((target) => ({ indexer: target.indexer, unit: target.unit })),
+    quotaStore: true,
+  });
+  const store =
+    options.storeFactory?.(metrics, logger) ?? createMemoryQuotaStore({ now: options.now });
+  const quotas = createQuotaManager({
+    store,
+    metrics,
+    logger,
+    targets,
+    now: options.now,
+  });
+  const upstream = createUpstreamClient({ metrics, logger });
+  const service = createSearchService({
+    config,
+    metrics,
+    logger,
+    upstream,
+    quotas,
+    now: options.now,
+  });
+  return {
+    service,
+    registry,
+    upstream,
+    rawLogs: () => buffer,
+    config,
+    metrics,
+    quotas,
+    store,
+    logger,
+  };
+}
+
+const QUOTA_CTX = { publicOrigin: "https://agg.example.com", callerKey: CLIENT_KEY };
+
+test("search skips an exhausted api quota without upstream calls and re-enables at rollover", async () => {
+  let now = Date.parse("2026-06-15T10:00:00Z");
+  const server = startServer(
+    () =>
+      new Response(rssFeed([{ title: "A" }], "http://upstream.example"), {
+        headers: { "Content-Type": "application/rss+xml" },
+      }),
+  );
+  const quota = { limit: 3, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const indexer = makeIndexer(server.origin, {
+    grabHosts: ["upstream.example"],
+    quotas: { api: quota },
+  });
+  const config = makeConfig([indexer]);
+  const harness = createQuotaSearchHarness(config, [{ indexer: "alpha", unit: "api", quota }], {
+    now: () => now,
+  });
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const result = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+      expect(result.outcomes[0]).toMatchObject({
+        indexer: "alpha",
+        status: "success",
+        items: 1,
+        fetchedPages: 1,
+      });
+    }
+    expect(server.requests).toHaveLength(3);
+    expect(harness.registry.get("aggregator_indexer_quota_limit", ["alpha", "api"])).toBe(3);
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["alpha", "api"])).toBe(3);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "api"])).toBe(1);
+    expect(
+      harness.registry.get("aggregator_indexer_quota_resets_at_seconds", ["alpha", "api"]),
+    ).toBe(Math.floor(Date.parse("2026-06-16T00:00:00Z") / 1000));
+    expect(harness.rawLogs()).toContain("indexer quota exhausted");
+
+    const denied = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(server.requests).toHaveLength(3);
+    expect(denied.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "skipped",
+        items: 0,
+        reason: "quota_api",
+        fetchedPages: 0,
+        quota: { unit: "api", used: 3, limit: 3 },
+      },
+    ]);
+    expect(denied.items).toEqual([]);
+    expect(harness.registry.get("aggregator_indexer_requests_total", ["alpha", "success"])).toBe(3);
+    expect(
+      harness.registry.get("aggregator_indexer_errors_total", ["alpha", "quota_exhausted"]),
+    ).toBe(0);
+
+    now = Date.parse("2026-06-16T00:00:01Z");
+    const reset = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(reset.outcomes[0]).toMatchObject({ status: "success", items: 1, fetchedPages: 1 });
+    expect(server.requests).toHaveLength(4);
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["alpha", "api"])).toBe(1);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "api"])).toBe(0);
+    expect(
+      harness.registry.get("aggregator_indexer_quota_resets_at_seconds", ["alpha", "api"]),
+    ).toBe(Math.floor(Date.parse("2026-06-17T00:00:00Z") / 1000));
+    expect(harness.rawLogs()).toContain("indexer quota available");
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("search page 2 denied by quota keeps page 1 and reports a partial quota_api outcome", async () => {
+  const now = Date.parse("2026-06-15T10:00:00Z");
+  const server = startServer((req) => {
+    const offset = Number(new URL(req.url).searchParams.get("offset") ?? "0");
+    return new Response(
+      rssFeedWithResponse(
+        [
+          { title: `Item ${offset + 1}`, guid: `g-${offset + 1}` },
+          { title: `Item ${offset + 2}`, guid: `g-${offset + 2}` },
+        ],
+        server.origin,
+        offset,
+        10,
+      ),
+      { headers: { "Content-Type": "application/rss+xml" } },
+    );
+  });
+  const quota = { limit: 1, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const indexer = makeIndexer(server.origin, {
+    maxUpstreamLimit: 2,
+    quotas: { api: quota },
+  });
+  const config = makeConfig([indexer]);
+  const harness = createQuotaSearchHarness(config, [{ indexer: "alpha", unit: "api", quota }], {
+    now: () => now,
+  });
+  try {
+    const result = await harness.service.search(
+      mapParams({ t: "search", q: "x", limit: "4", offset: "0" }),
+      QUOTA_CTX,
+    );
+    expect(server.requests).toHaveLength(1);
+    expect(result.items).toHaveLength(2);
+    expect(result.total).toBe(10);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "partial",
+        items: 2,
+        reason: "quota_api",
+        fetchedPages: 1,
+        partial: true,
+        upstreamTotal: 10,
+        quota: { unit: "api", used: 1, limit: 1 },
+      },
+    ]);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "api"])).toBe(1);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("in-band Newznab request-limit error marks the api quota exhausted", async () => {
+  const now = Date.parse("2026-06-15T10:00:00Z");
+  const server = startServer(
+    () =>
+      new Response(
+        '<?xml version="1.0" encoding="UTF-8"?><error code="500" description="Request limit reached for today"/>',
+        { status: 200, headers: { "Content-Type": "application/xml" } },
+      ),
+  );
+  const quota = { limit: 10, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const indexer = makeIndexer(server.origin, { quotas: { api: quota } });
+  const config = makeConfig([indexer]);
+  const harness = createQuotaSearchHarness(config, [{ indexer: "alpha", unit: "api", quota }], {
+    now: () => now,
+  });
+  try {
+    const result = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(result.outcomes).toEqual([
+      {
+        indexer: "alpha",
+        status: "error",
+        items: 0,
+        reason: "quota_exhausted",
+        fetchedPages: 0,
+        quota: { unit: "api", used: 10, limit: 10 },
+      },
+    ]);
+    expect(
+      harness.registry.get("aggregator_indexer_errors_total", ["alpha", "quota_exhausted"]),
+    ).toBe(1);
+    expect(
+      harness.registry.get("aggregator_indexer_errors_total", ["alpha", "invalid_response"]),
+    ).toBe(0);
+    expect(harness.registry.get("aggregator_indexer_requests_total", ["alpha", "success"])).toBe(1);
+    expect(harness.registry.get("aggregator_indexer_quota_used", ["alpha", "api"])).toBe(10);
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "api"])).toBe(1);
+    expect(harness.rawLogs()).toContain("upstream quota exhausted");
+
+    const next = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(next.outcomes[0]).toMatchObject({
+      status: "skipped",
+      reason: "quota_api",
+      quota: { unit: "api", used: 10, limit: 10 },
+    });
+    expect(server.requests).toHaveLength(1);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("upstream HTTP 429 classifies search outcome as quota_exhausted and marks the quota", async () => {
+  const now = Date.parse("2026-06-15T10:00:00Z");
+  const server = startServer(
+    () => new Response("slow down", { status: 429, headers: { "Content-Type": "text/plain" } }),
+  );
+  const quota = { limit: 4, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const indexer = makeIndexer(server.origin, { quotas: { api: quota } });
+  const config = makeConfig([indexer]);
+  const harness = createQuotaSearchHarness(config, [{ indexer: "alpha", unit: "api", quota }], {
+    now: () => now,
+  });
+  try {
+    const result = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(result.outcomes[0]).toMatchObject({
+      status: "error",
+      reason: "quota_exhausted",
+      fetchedPages: 0,
+      quota: { unit: "api", used: 4, limit: 4 },
+    });
+    expect(harness.registry.get("aggregator_indexer_requests_total", ["alpha", "error"])).toBe(1);
+    expect(harness.registry.get("aggregator_indexer_errors_total", ["alpha", "http_status"])).toBe(
+      1,
+    );
+    expect(harness.registry.get("aggregator_indexer_quota_exhausted", ["alpha", "api"])).toBe(1);
+  } finally {
+    server.server.stop(true);
+  }
+});
+
+test("quota store failure fails open and search still reaches the upstream indexer", async () => {
+  const now = Date.parse("2026-06-15T10:00:00Z");
+  const server = startServer(
+    () =>
+      new Response(rssFeed([{ title: "A" }], "http://upstream.example"), {
+        headers: { "Content-Type": "application/rss+xml" },
+      }),
+  );
+  const quota = { limit: 1, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const indexer = makeIndexer(server.origin, {
+    grabHosts: ["upstream.example"],
+    quotas: { api: quota },
+  });
+  const config = makeConfig([indexer]);
+  const harness = createQuotaSearchHarness(config, [{ indexer: "alpha", unit: "api", quota }], {
+    now: () => now,
+    storeFactory: (metrics, logger) =>
+      createRedisQuotaStore("redis://127.0.0.1:1/0", {
+        logger,
+        timeoutMs: 200,
+        now: () => now,
+        onError: (op) => metrics.quotaStoreErrorsTotal.inc(op),
+        onUpChange: (isUp) => metrics.quotaStoreUp.set(isUp ? 1 : 0),
+      }),
+  });
+  harness.metrics.quotaStoreUp.set(1);
+  try {
+    const result = await harness.service.search(mapParams({ t: "search", q: "x" }), QUOTA_CTX);
+    expect(result.outcomes[0]).toMatchObject({ status: "success", items: 1, fetchedPages: 1 });
+    expect(server.requests).toHaveLength(1);
+    expect(harness.registry.get("aggregator_quota_store_up")).toBe(0);
+    expect(harness.registry.get("aggregator_quota_store_errors_total", ["reserve"])).toBe(1);
+    expect(harness.rawLogs()).toContain("quota store unavailable; failing open");
+    expect(harness.rawLogs()).not.toContain("redis://127.0.0.1:1");
+  } finally {
+    server.server.stop(true);
+  }
 });

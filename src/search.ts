@@ -5,11 +5,14 @@ import { type Logger, sanitizeUpstreamDetail } from "./logger";
 import type { AggregatorMetrics, UpstreamErrorReason } from "./metrics";
 import {
   InvalidResponseError,
+  isQuotaExhaustedNewznabError,
   type MappedItem,
   mapItemWithOutcome,
   type ParsedUpstreamRss,
   parseUpstreamRssWithMeta,
 } from "./newznab";
+import type { QuotaManager } from "./quota";
+import type { QuotaUnit } from "./quota-window";
 import { RedirectError, type UpstreamClient, UpstreamError } from "./upstream-client";
 
 export const MAX_UPSTREAM_BODY_BYTES = 32 * 1024 * 1024;
@@ -37,17 +40,28 @@ export interface SearchContext {
   signal?: AbortSignal;
 }
 
+export type IndexerOutcomeStatus = "success" | "error" | "skipped" | "partial";
+export type IndexerOutcomeReason = UpstreamErrorReason | "quota_api";
+
+export interface IndexerOutcomeQuota {
+  unit: QuotaUnit;
+  used: number;
+  limit: number;
+}
+
 export interface IndexerOutcome {
   indexer: string;
-  status: "success" | "error";
+  status: IndexerOutcomeStatus;
   items: number;
-  reason?: UpstreamErrorReason;
+  reason?: IndexerOutcomeReason;
   /** Upstream pages successfully fetched for this indexer in this search. */
   fetchedPages: number;
   /** Upstream `<newznab:response total>` when the indexer reported one. */
   upstreamTotal?: number;
   /** True when more upstream rows remained than were fetched (pages cap, budget, or later-page error). */
   partial?: boolean;
+  /** Quota counters captured when an indexer is skipped or partially denied. */
+  quota?: IndexerOutcomeQuota;
 }
 
 export interface SearchResult {
@@ -62,6 +76,8 @@ export interface SearchServiceDeps {
   metrics: AggregatorMetrics;
   logger: Logger;
   upstream: UpstreamClient;
+  /** Optional quota manager; absent when no quotas are configured. */
+  quotas?: QuotaManager;
   /** Returns milliseconds since the Unix epoch. */
   now?: () => number;
 }
@@ -522,13 +538,14 @@ function declaredContentLengthTooLarge(headers: Headers): boolean {
 }
 
 export function createSearchService(deps: SearchServiceDeps): SearchService {
-  const { config, metrics, logger, upstream } = deps;
+  const { config, metrics, logger, upstream, quotas } = deps;
   const nowMs = (): number => (deps.now ? deps.now() : Date.now());
   const grabService = createGrabService({
     config,
     metrics,
     logger,
     upstream,
+    quotas,
     now: deps.now,
   });
 
@@ -555,7 +572,11 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             total?: number;
             offset?: number;
           }
-        | { ok: false; reason: UpstreamErrorReason };
+        | {
+            ok: false;
+            reason: IndexerOutcomeReason;
+            quota?: IndexerOutcomeQuota;
+          };
 
       interface IndexerPagingState {
         indexer: ResolvedIndexer;
@@ -565,8 +586,9 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
         rawFetched: number;
         items: MappedItem[];
         upstreamTotal?: number;
-        status: "success" | "error";
-        reason?: UpstreamErrorReason;
+        status: IndexerOutcomeStatus;
+        reason?: IndexerOutcomeReason;
+        quota?: IndexerOutcomeQuota;
         moreUpstream: boolean;
         blocked: boolean;
       }
@@ -577,7 +599,14 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
         pageLimit: number,
         timeoutMs: number,
       ): Promise<PageResult> => {
-        const failure = (reason: UpstreamErrorReason): PageResult => ({ ok: false, reason });
+        const failure = (
+          reason: IndexerOutcomeReason,
+          quota?: IndexerOutcomeQuota,
+        ): PageResult => ({
+          ok: false,
+          reason,
+          ...(quota !== undefined ? { quota } : {}),
+        });
         const pageStartedAt = nowMs();
         let responseStatus: number | null = null;
         let responseContentType: string | null = null;
@@ -612,6 +641,32 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
           });
         };
 
+        const markInBandQuota = async (
+          code: string,
+          description: string,
+          countError: boolean,
+        ): Promise<PageResult> => {
+          const secrets = [indexer.apiKey];
+          const safeDescription = sanitizeUpstreamDetail(description, secrets);
+          const decision = quotas ? await quotas.markExhausted(indexer.name, "api") : null;
+          if (countError) {
+            metrics.indexerErrorsTotal.inc(indexer.name, "quota_exhausted");
+          }
+          const quota =
+            decision !== null
+              ? { unit: decision.unit, used: decision.used, limit: decision.limit }
+              : undefined;
+          logger.warn("upstream quota exhausted", {
+            indexer: indexer.name,
+            reason: "quota_exhausted",
+            ...responseFields(),
+            upstreamCode: code,
+            upstreamDescription: safeDescription,
+            ...(quota !== undefined ? { quota } : {}),
+          });
+          return failure("quota_exhausted", quota);
+        };
+
         let url: URL;
         try {
           url = buildUpstreamUrl(params, indexer, {
@@ -626,6 +681,17 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             reason: "invalid_response",
           });
           return failure("invalid_response");
+        }
+
+        if (quotas) {
+          const decision = await quotas.reserve(indexer.name, "api");
+          if (decision !== null && !decision.allowed) {
+            return failure("quota_api", {
+              unit: decision.unit,
+              used: decision.used,
+              limit: decision.limit,
+            });
+          }
         }
 
         try {
@@ -681,6 +747,12 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             parsedResult = parseUpstreamRssWithMeta(xmlText);
           } catch (error) {
             if (error instanceof InvalidResponseError) {
+              if (
+                error.newznabError &&
+                isQuotaExhaustedNewznabError(error.code, error.description)
+              ) {
+                return await markInBandQuota(error.code, error.description, true);
+              }
               logInvalidResponse(error, xmlText);
               return failure("invalid_response");
             }
@@ -772,6 +844,9 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             failureReason = "invalid_response";
             logInvalidResponse(error);
           } else if (error instanceof UpstreamError) {
+            if (error.reason === "http_status" && error.status === 429) {
+              return await markInBandQuota("429", "HTTP 429 Too Many Requests", false);
+            }
             failureReason = error.reason;
             logger.warn("upstream search failed", {
               indexer: indexer.name,
@@ -840,8 +915,15 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             state.indexer.timeoutMs,
           );
           if (!result.ok) {
+            if (result.reason === "quota_api") {
+              state.status = "skipped";
+              state.reason = result.reason;
+              state.quota = result.quota;
+              return;
+            }
             state.status = "error";
             state.reason = result.reason;
+            state.quota = result.quota;
             return;
           }
           state.pages = 1;
@@ -900,6 +982,11 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             const result = await fetchPage(state.indexer, offset, limit, timeoutMs);
             if (!result.ok) {
               state.blocked = true;
+              if (result.reason === "quota_api" || result.reason === "quota_exhausted") {
+                state.status = "partial";
+                state.reason = result.reason;
+                state.quota = result.quota;
+              }
               return;
             }
             state.pages += 1;
@@ -927,6 +1014,17 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
           merged.push(decorate(item, inputOrder));
           inputOrder += 1;
         }
+        if (state.status === "skipped") {
+          outcomes.push({
+            indexer: state.indexer.name,
+            status: "skipped",
+            items: 0,
+            reason: state.reason ?? "quota_api",
+            fetchedPages: 0,
+            ...(state.quota !== undefined ? { quota: state.quota } : {}),
+          });
+          continue;
+        }
         if (state.status === "error") {
           outcomes.push({
             indexer: state.indexer.name,
@@ -934,7 +1032,24 @@ export function createSearchService(deps: SearchServiceDeps): SearchService {
             items: 0,
             reason: state.reason ?? "network",
             fetchedPages: state.pages,
+            ...(state.quota !== undefined ? { quota: state.quota } : {}),
           });
+          continue;
+        }
+        if (state.status === "partial") {
+          outcomes.push({
+            indexer: state.indexer.name,
+            status: "partial",
+            items: state.items.length,
+            reason: state.reason ?? "quota_api",
+            fetchedPages: state.pages,
+            partial: true,
+            ...(state.upstreamTotal !== undefined ? { upstreamTotal: state.upstreamTotal } : {}),
+            ...(state.quota !== undefined ? { quota: state.quota } : {}),
+          });
+          if (state.upstreamTotal !== undefined) {
+            remainingUpstream += Math.max(0, state.upstreamTotal - state.rawFetched);
+          }
           continue;
         }
         const partial = state.moreUpstream;

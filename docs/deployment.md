@@ -1,6 +1,6 @@
 # Deployment
 
-The aggregator is stateless: it writes nothing to disk, keeps no cache or database, and any replica sharing the same config and secrets can serve any request (including grab links issued by another replica).
+The aggregator is stateless by default: it writes nothing to disk, keeps no cache or database, and any replica sharing the same config and secrets can serve any request (including grab links issued by another replica). If you configure per-indexer quotas, the only external state is quota counters in Redis; see [Redis for quota tracking](#redis-for-quota-tracking).
 
 ## Container image
 
@@ -136,6 +136,17 @@ In a Flux-managed cluster the Deployment is typically owned by Git rather than b
 - **Secret from a secret manager.** Do not commit real `secrets.yaml`. Use SOPS-encrypted manifests, External Secrets Operator, or Sealed Secrets to materialize the `aiostreams-nzb-aggregator-secrets` Secret with a `secrets.yaml` key. Same recommendation applies to `grabSecret` and client keys; every replica stops working for outstanding grab links if the secret changes, so roll it out atomically.
 - **Namespace/host consistency.** Ensure the `Service` name/namespace and `server.publicBaseUrl` match the address AIOStreams and its proxy exclusions use (see [`aiostreams.md`](aiostreams.md#proxy-interaction-important)).
 
+## Redis for quota tracking
+
+Quota tracking is optional; when no indexer configures `quotas`, the aggregator opens no Redis connection. To enable quotas:
+
+- Add `redisUrl` to `secrets.yaml` (for example `redis://redis.aiostreams-nzb-aggregator.svc.cluster.local:6379/0`). Use a dedicated Redis DB index or instance shared by all aggregator replicas so counters are consistent across replicas; do not reuse a Redis used for unrelated data.
+- **Durability:** enable AOF (`appendonly yes`, `appendfsync everysec`) if quota usage must survive a Redis restart; losing Redis data resets counters to zero, allowing requests up to the configured limit again.
+- **Eviction:** use `maxmemory-policy noeviction` (or size Redis so quota keys never evict). Quota keys are small counters with TTL `(resetsAt − now) + 3600 s`, so memory is naturally bounded by configured indexers × units; eviction of quota keys would silently forget usage.
+- **Network:** restrict Redis to the aggregator (NetworkPolicy, TLS via `rediss://` and auth in the URL where required). The URL is a secret and is never logged.
+- **Fail-open:** when Redis is unreachable or slower than 500 ms, the aggregator logs one warning per outage and keeps serving searches/grabs uncounted (`aggregator_quota_store_up` = 0, `aggregator_quota_store_errors_total` increments). Recovery is automatic and logged once. Do not make readiness depend on Redis unless you prefer fail-closed behaviour; the aggregator intentionally stays ready.
+- Grant all replicas the same `redisUrl`; changing it requires a restart.
+
 ## Security notes
 
 - Serve the aggregator over TLS (directly or via a reverse proxy) and set `publicBaseUrl` to the external URL; client API keys are embedded in enclosure URLs.
@@ -143,3 +154,4 @@ In a Flux-managed cluster the Deployment is typically owned by Git rather than b
 - Restrict `/metrics` at the network layer.
 - Run read-only, non-root, with no privilege escalation (as in the example manifests).
 - Rotating `grabSecret` invalidates all outstanding grab links; rotating a client key requires updating AIOStreams.
+- `redisUrl` may embed a password; treat it like any other secret in `secrets.yaml`.

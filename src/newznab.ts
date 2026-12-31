@@ -438,6 +438,46 @@ function findResponseElement(channel: Record<string, unknown>): unknown {
   return undefined;
 }
 
+const QUOTA_DESCRIPTION_PATTERN =
+  /(?:request|api|daily|download|nzb|query|rate)\s+limit(?:\s+(?:reached|exceeded))?|\blimit\s+(?:reached|exceeded)\b|\bquota\s+(?:exceeded|exhausted)\b/iu;
+
+export function isQuotaLimitDescription(description: string): boolean {
+  return QUOTA_DESCRIPTION_PATTERN.test(description);
+}
+
+export function isQuotaExhaustedNewznabError(code: string, description: string): boolean {
+  if (code.trim() === "429") {
+    return true;
+  }
+  return isQuotaLimitDescription(description);
+}
+
+export function parseNewznabErrorXml(
+  xmlText: string,
+): { code: string; description: string } | undefined {
+  const normalized = xmlText.replace(/^\uFEFF?[\s\uFEFF]*/u, "");
+  const stripped = normalized.replace(/^<\?xml[^>]*\?>\s*/u, "");
+  if (!stripped.startsWith("<error")) {
+    return undefined;
+  }
+  if (XMLValidator.validate(stripped) !== true) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = upstreamParser.parse(stripped);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.error)) {
+    return undefined;
+  }
+  const code = attrOfRecord(parsed.error, "@_code") ?? "unknown";
+  const description =
+    attrOfRecord(parsed.error, "@_description") ?? "Upstream returned a Newznab error";
+  return { code, description };
+}
+
 export function parseUpstreamRssWithMeta(xmlText: string): ParsedUpstreamRss {
   if (typeof xmlText !== "string" || xmlText.trim().length === 0) {
     throw new InvalidResponseError("Empty upstream XML response", { code: "empty_response" });

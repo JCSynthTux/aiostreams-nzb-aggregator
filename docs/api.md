@@ -84,7 +84,7 @@ On success the aggregator fetches the upstream NZB using the resolved indexer's 
 - `Content-Type: application/x-nzb`
 - `Content-Disposition: attachment; filename="<sanitized>.nzb"` (filename from upstream `Content-Disposition`, else final URL path segment, else `download`; ASCII-sanitized, basename only, max ~200 chars, `.nzb` ensured).
 
-Upstream failure (timeout, non-2xx, network error, disallowed/too many redirects, empty body) returns HTTP 500 with Newznab XML `<error code="900" description="Upstream grab failed"/>` and never exposes upstream bodies or partial data. After streaming starts, an upstream timeout/disconnect terminates the stream rather than producing a clean error body.
+Upstream failure (timeout, non-2xx, network error, disallowed/too many redirects, empty body, non-quota Newznab `<error>`) returns HTTP 500 with Newznab XML `<error code="900" description="Upstream grab failed"/>` and never exposes upstream bodies or partial data. After streaming starts, an upstream timeout/disconnect terminates the stream rather than producing a clean error body. If an indexer has a configured `nzb` quota and it is exhausted (locally or because the upstream returned a quota-limit Newznab error/HTTP 429), the grab makes no upstream call and returns **HTTP 200** with `Content-Type: application/xml; charset=utf-8` and `<error code="900" description="Indexer quota exceeded (nzb); resets at 2027-01-01T00:00:00+02:00"/>`, where the reset time is rendered in the quota's configured timezone. AIOStreams surfaces this description to the user. Search outcomes for quota-exhausted indexers are skipped/partial (see [`configuration.md`](configuration.md#indexer-quotas)) while the HTTP search response remains 200 RSS.
 
 ## Signed `guid` token format
 
