@@ -138,7 +138,12 @@ export function errorXml(code: number | string, description: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<error code="${xmlEscape(String(code))}" description="${xmlEscape(description)}"/>\n`;
 }
 
-const CATEGORY_NAMES: Record<string, string> = {
+/**
+ * Standard Newznab/NNTMUX movie and TV category tree. Some indexers swap
+ * individual ids (for example Miatrix swaps 2050/2060); the aggregator
+ * advertises the standard meanings so clients can route by them.
+ */
+export const NEWZNAB_CATEGORY_NAMES: Readonly<Record<string, string>> = {
   "2000": "Movies",
   "2010": "Movies/Foreign",
   "2020": "Movies/Other",
@@ -147,17 +152,20 @@ const CATEGORY_NAMES: Record<string, string> = {
   "2045": "Movies/UHD",
   "2050": "Movies/BluRay",
   "2060": "Movies/3D",
+  "2070": "Movies/DVD",
+  "2080": "Movies/WEB-DL",
+  "2090": "Movies/x265",
   "5000": "TV",
-  "5010": "TV/Foreign",
-  "5020": "TV/SD",
-  "5030": "TV/HD",
-  "5040": "TV/Other",
+  "5010": "TV/WEB-DL",
+  "5020": "TV/Foreign",
+  "5030": "TV/SD",
+  "5040": "TV/HD",
   "5045": "TV/UHD",
-  "5050": "TV/Anime",
-  "5060": "TV/Documentary",
-  "5070": "TV/Reality",
-  "5080": "TV/Sport",
-  "5090": "TV/News",
+  "5050": "TV/Other",
+  "5060": "TV/Sport",
+  "5070": "TV/Anime",
+  "5080": "TV/Documentary",
+  "5090": "TV/x265",
 };
 
 export function capsXml(options: CapsXmlOptions): string {
@@ -177,24 +185,24 @@ export function capsXml(options: CapsXmlOptions): string {
     }
     categoryLines.push(`    <category id="${xmlEscape(id)}" name="${xmlEscape(name)}">`);
     for (const subcat of subcats) {
-      const subName = CATEGORY_NAMES[subcat] ?? subcat;
+      const subName = NEWZNAB_CATEGORY_NAMES[subcat] ?? subcat;
       categoryLines.push(`      <subcat id="${xmlEscape(subcat)}" name="${xmlEscape(subName)}"/>`);
     }
     categoryLines.push("    </category>");
   };
 
   if (codes.includes("2000") || movieSubcats.length > 0) {
-    renderCategory("2000", CATEGORY_NAMES["2000"], movieSubcats);
+    renderCategory("2000", NEWZNAB_CATEGORY_NAMES["2000"], movieSubcats);
   }
   if (codes.includes("5000") || tvSubcats.length > 0) {
-    renderCategory("5000", CATEGORY_NAMES["5000"], tvSubcats);
+    renderCategory("5000", NEWZNAB_CATEGORY_NAMES["5000"], tvSubcats);
   }
   for (const code of codes) {
     if (code.startsWith("2") || code.startsWith("5")) {
       continue;
     }
     categoryLines.push(
-      `    <category id="${xmlEscape(code)}" name="${xmlEscape(CATEGORY_NAMES[code] ?? code)}"/>`,
+      `    <category id="${xmlEscape(code)}" name="${xmlEscape(NEWZNAB_CATEGORY_NAMES[code] ?? code)}"/>`,
     );
   }
 

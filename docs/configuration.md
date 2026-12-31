@@ -150,7 +150,7 @@ indexers:
     catMode: passthrough
     catMap:
       "2000": "2040" # Movies -> Movies/HD for this indexer
-      "5000": "5030" # TV -> TV/HD for this indexer
+      "5000": "5040" # TV -> TV/HD for this indexer
     maxUpstreamLimit: 100
 
   - name: ninjacentral
@@ -211,8 +211,15 @@ Secrets are never written to logs, error messages, metrics labels, HTTP response
 The default movie/TV category list (also advertised by `t=caps`) is:
 
 ```
-2000,2010,2020,2030,2040,2045,2050,2060,5000,5010,5020,5030,5040,5045,5050,5060,5070,5080,5090
+2000,2010,2020,2030,2040,2045,2050,2060,2070,2080,2090,5000,5010,5020,5030,5040,5045,5050,5060,5070,5080,5090
 ```
+
+The advertised names follow the standard Newznab/NNTMUX tree:
+
+- Movies: 2000 Movies, 2010 Foreign, 2020 Other, 2030 SD, 2040 HD, 2045 UHD, 2050 BluRay, 2060 3D, 2070 DVD, 2080 WEB-DL, 2090 x265.
+- TV: 5000 TV, 5010 WEB-DL, 5020 Foreign, 5030 SD, 5040 HD, 5045 UHD, 5050 Other, 5060 Sport, 5070 Anime, 5080 Documentary, 5090 x265.
+
+Some indexers swap individual ids (for example Miatrix swaps 2050/2060); the aggregator advertises and defaults to the standard meanings. AIOStreams ignores caps categories, but other clients route by them.
 
 For each search and each indexer, the effective `cat` is resolved as follows:
 

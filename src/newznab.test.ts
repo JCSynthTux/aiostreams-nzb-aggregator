@@ -8,6 +8,7 @@ import {
   type MappedItem,
   mapItem,
   mapItemWithOutcome,
+  NEWZNAB_CATEGORY_NAMES,
   type ParsedItem,
   parseUpstreamRss,
   rssXml,
@@ -96,7 +97,42 @@ test("xmlEscape escapes XML text and strips illegal control characters", () => {
   expect(stripIllegalXmlChars("emoji 😀")).toBe("emoji 😀");
 });
 
-test("capsXml advertises server name, limits, search modes, and default categories", () => {
+test("Newznab category table matches the standard 22-id movie and TV tree", () => {
+  const expected = {
+    "2000": "Movies",
+    "2010": "Movies/Foreign",
+    "2020": "Movies/Other",
+    "2030": "Movies/SD",
+    "2040": "Movies/HD",
+    "2045": "Movies/UHD",
+    "2050": "Movies/BluRay",
+    "2060": "Movies/3D",
+    "2070": "Movies/DVD",
+    "2080": "Movies/WEB-DL",
+    "2090": "Movies/x265",
+    "5000": "TV",
+    "5010": "TV/WEB-DL",
+    "5020": "TV/Foreign",
+    "5030": "TV/SD",
+    "5040": "TV/HD",
+    "5045": "TV/UHD",
+    "5050": "TV/Other",
+    "5060": "TV/Sport",
+    "5070": "TV/Anime",
+    "5080": "TV/Documentary",
+    "5090": "TV/x265",
+  };
+  expect(Object.keys(NEWZNAB_CATEGORY_NAMES).sort()).toEqual(Object.keys(expected).sort());
+  expect(Object.keys(NEWZNAB_CATEGORY_NAMES)).toHaveLength(22);
+  expect(NEWZNAB_CATEGORY_NAMES).toEqual(expected);
+  expect(NEWZNAB_CATEGORY_NAMES["5010"]).toBe("TV/WEB-DL");
+  expect(NEWZNAB_CATEGORY_NAMES["5020"]).toBe("TV/Foreign");
+  for (const code of ["2070", "2080", "2090"]) {
+    expect(NEWZNAB_CATEGORY_NAMES[code]).toBeDefined();
+  }
+});
+
+test("capsXml advertises server name, limits, search modes, and the standard default categories", () => {
   const xml = capsXml({
     name: "My Aggregator",
     maxResults: 500,
@@ -111,9 +147,25 @@ test("capsXml advertises server name, limits, search modes, and default categori
   expect(xml).toContain('<tv-search available="yes"');
   expect(xml).toContain('<category id="2000" name="Movies">');
   expect(xml).toContain('<category id="5000" name="TV">');
-  for (const code of DEFAULT_CATS.split(",")) {
+  const defaultCodes = DEFAULT_CATS.split(",");
+  expect(defaultCodes).toHaveLength(22);
+  for (const code of defaultCodes) {
     expect(xml).toContain(`id="${code}"`);
+    const name = NEWZNAB_CATEGORY_NAMES[code];
+    expect(name).toBeDefined();
+    expect(xml).toContain(
+      code === "2000" || code === "5000"
+        ? `<category id="${code}" name="${name}">`
+        : `<subcat id="${code}" name="${name}"/>`,
+    );
   }
+  expect(xml).toContain('<subcat id="5010" name="TV/WEB-DL"/>');
+  expect(xml).toContain('<subcat id="5020" name="TV/Foreign"/>');
+  expect(xml).toContain('<subcat id="2070" name="Movies/DVD"/>');
+  expect(xml).toContain('<subcat id="2080" name="Movies/WEB-DL"/>');
+  expect(xml).toContain('<subcat id="2090" name="Movies/x265"/>');
+  expect(xml).toContain('<subcat id="5060" name="TV/Sport"/>');
+  expect(xml).toContain('<subcat id="5080" name="TV/Documentary"/>');
   expect(xml).toContain('supportedParams="q,imdbid,tmdbid,year,cat"');
   expect(xml).toContain('supportedParams="q,imdbid,tvdbid,tmdbid,season,ep,year,cat"');
 });
