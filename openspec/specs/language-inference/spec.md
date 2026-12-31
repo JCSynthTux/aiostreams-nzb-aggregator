@@ -7,7 +7,7 @@ Defines title-based audio and subtitle language inference for releases whose ups
 ## Requirements
 
 ### Requirement: Audio and subtitle language inference from release titles
-Provide a pure, deterministic title-based language inference function modelled on Sonarr's TV and Radarr's movie `LanguageParser` design, with tables re-derived from scratch in TypeScript. Inference SHALL match whole tokens only, give explicit markers precedence over bare language tokens, classify tokens followed by subtitle markers as subtitles, abstain when no concrete language matches, and never infer English from missing markers.
+Provide a pure, deterministic title-based language inference function modelled on Sonarr's TV and Radarr's movie `LanguageParser` design, with tables re-derived from scratch in TypeScript. Inference SHALL match whole tokens only, give explicit markers precedence over bare language tokens, classify tokens followed by subtitle markers as subtitles, add English for a qualifying non-adjacent `DL`, abstain when no concrete language matches, and never infer English from missing markers.
 
 #### Scenario: Explicit audio marker wins over bare tokens
 - **GIVEN** the movie title `Movie.2024.GERMAN.DL.1080p`
@@ -37,8 +37,30 @@ Provide a pure, deterministic title-based language inference function modelled o
 - **THEN** the first has audio `["French"]`
 - **AND** the second has audio `[]` and subs `["French"]`
 
+#### Scenario: Non-adjacent DL adds English after the anchor
+- **GIVEN** the TV title `Breaking.Bad.S01E01.German.EAC3D.DL.2160p.WEB.SDR.HEVC-NIMA4K`
+- **WHEN** languages are inferred for kind `tv`
+- **THEN** audio is `["German","English"]` and subs is `[]`
+- **AND** confidence is `high`
+- **AND** `matched` includes `DL(non-adjacent)`
+
+#### Scenario: Non-adjacent DL works with WEB-DL beside a separate DL token
+- **GIVEN** the movie title `Movie.2024.French.1080p.WEB-DL.DL`
+- **WHEN** languages are inferred for kind `movie`
+- **THEN** audio is `["French","English"]` and confidence is `high`
+- **AND** `matched` includes `DL(non-adjacent)`
+
+#### Scenario: Non-adjacent DL abstains without a concrete DL language
+- **GIVEN** titles `Movie.2024.1080p.WEB-DL`, `Movie.2024.1080p.WEB-DL.DL`, `Movie.2024.German.1080p.WEB-DL`, `Movie.2024.Russian.1080p.DL`, `Movie.2024.German.1080p.ML`, and `Movie.2024.English.German.1080p.DL`
+- **WHEN** languages are inferred for kind `movie`
+- **THEN** `Movie.2024.1080p.WEB-DL`, `Movie.2024.1080p.WEB-DL.DL` and `Movie.2024.1080p.ML`-style titles without a language abstain (or omit English)
+- **AND** `Movie.2024.German.1080p.WEB-DL` gives only `["German"]`
+- **AND** `Movie.2024.Russian.1080p.DL` gives only `["Russian"]` (not a DL-language)
+- **AND** `Movie.2024.German.1080p.ML` gives only `["German"]` (`ML` never adds English)
+- **AND** `Movie.2024.English.German.1080p.DL` stays `["English","German"]` (explicit multi-language list)
+
 #### Scenario: Ambiguous markers abstain
-- **GIVEN** titles `Movie.2024.MULTI.1080p`, `Movie.2024.1080p.WEB-DL`, and `Movie.2024.Original.1080p`
+- **GIVEN** titles `Movie.2024.MULTI.1080p`, `Movie.2024.1080p.WEB-DL`, `Movie.2024.DL.1080p`, and `Movie.2024.Original.1080p`
 - **WHEN** languages are inferred for kind `movie`
 - **THEN** audio is `[]`, subs is `[]`, and confidence is `none` for each
 - **AND** `WEB-DL` never counts as the `DL` marker
