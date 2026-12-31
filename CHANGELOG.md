@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.11.0] - 2026-12-31
+
+### Added
+
+- **observability:** restructure Grafana dashboard into sections and add concurrency bar chart ([baff65d](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/baff65ddad6bc9ee1493996373c5532002a4d4b1))
+
 ## [0.10.1] - 2026-12-31
 
 ### Fixed
