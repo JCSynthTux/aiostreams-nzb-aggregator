@@ -98,10 +98,10 @@ For every search request, the aggregator SHALL send `extended=1` to each upstrea
 - **THEN** the upstream request includes `extended=1` and does not include `extended=0`
 
 ### Requirement: Capabilities document
-`GET /api?t=caps` SHALL return a Newznab capabilities XML document without querying upstream indexers. The document MUST advertise a server title equal to `server.name`, limits with `max` equal to `aggregator.maxResults` and default 100, available `movie`, `tvsearch`, and `search` modes with their supported parameters, and default Newznab movie and TV categories.
+`GET /api?t=caps` SHALL return Newznab capabilities XML locally without querying upstream indexers. It MUST advertise `server.name`, limits `max = min(aggregator.maxResults, Σ enabled maxUpstreamLimit × maxUpstreamPages)` with default 100, available `movie`/`tvsearch`/`search` modes with supported parameters, and the standard 22-id Newznab movie and TV category tree (see scenarios).
 
 #### Scenario: Caps document describes the aggregator
-- **GIVEN** `server.name` is `My Aggregator` and `aggregator.maxResults` is 500
+- **GIVEN** `server.name` is `My Aggregator` and the achievable paging depth is 500
 - **WHEN** a client requests `GET /api?t=caps&apikey=<valid>`
 - **THEN** the response is Newznab caps XML with server title `My Aggregator`
 - **AND** it advertises `movie`, `tvsearch`, and `search` as available search modes
@@ -113,6 +113,24 @@ For every search request, the aggregator SHALL send `extended=1` to each upstrea
 - **WHEN** a client requests `GET /api?t=caps&apikey=<valid>`
 - **THEN** the response is HTTP 200 with the caps XML
 - **AND** no upstream indexer request is made
+
+#### Scenario: Caps lists the standard TV and movie categories
+- **GIVEN** a client requests `GET /api?t=caps&apikey=<valid>`
+- **WHEN** the category tree is inspected
+- **THEN** `5010` is `TV/WEB-DL` and `5020` is `TV/Foreign`
+- **AND** `5060` is `TV/Sport`, `5070` is `TV/Anime`, `5080` is `TV/Documentary`, and `5090` is `TV/x265`
+- **AND** movie subcategories `2070` (`Movies/DVD`), `2080` (`Movies/WEB-DL`), and `2090` (`Movies/x265`) are listed
+
+#### Scenario: Caps limits max reports achievable paging depth
+- **GIVEN** `aggregator.maxResults` is 1000, `aggregator.maxUpstreamPages` is 2, three enabled indexers have `maxUpstreamLimit: 100`, and one disabled indexer has `maxUpstreamLimit: 100`
+- **WHEN** a client requests `GET /api?t=caps&apikey=<valid>`
+- **THEN** the limits section reports `max="600"` (three enabled indexers × 100 × 2; the disabled indexer is excluded)
+- **AND** the default remains 100
+
+#### Scenario: Caps max is capped by aggregator.maxResults
+- **GIVEN** `aggregator.maxResults` is 500 and the paging depth of enabled indexers exceeds 500
+- **WHEN** a client requests `GET /api?t=caps&apikey=<valid>`
+- **THEN** the limits section reports `max="500"`
 
 ### Requirement: Search pagination parameters
 Search requests SHALL interpret `limit` and `offset` as non-negative integers. Missing `limit` defaults to 100 and missing `offset` defaults to 0. A `limit` larger than `aggregator.maxResults` MUST be clamped to the maximum, and an `offset` at or beyond the maximum yields an empty result set. Malformed, negative, or non-integer values MUST return HTTP 400 with Newznab error code 200.
@@ -261,7 +279,7 @@ During mapping, an enclosure URL MUST be an absolute `http`/`https` URL on the `
 - **AND** `aggregator_indexer_errors_total{indexer="alpha",reason="invalid_response"}` increases
 
 ### Requirement: Search response envelope
-Search responses SHALL be RSS 2.0 XML using the Newznab namespace with a `<newznab:response offset="..." total="..."/>` child of `<channel>` (after items is allowed). Offset MUST equal the requested offset; total MUST equal the merged deduplicated count before slicing (a lower bound that may vary across pages). Empty results yield valid RSS with zero items and total 0.
+Search responses SHALL be RSS 2.0 XML in the Newznab namespace with `<newznab:response offset="..." total="..."/>` as a child of `<channel>`. `offset` MUST equal the requested offset; `total` MUST equal `mergedUniqueCount + remainingUpstream` per `aggregator-search-fanout` (potentially exceeding `maxResults`). Empty results yield valid RSS with zero items and total 0.
 
 #### Scenario: Envelope reports offset and total
 - **GIVEN** a search with `offset=2&limit=1` over three merged deduplicated results
@@ -280,6 +298,12 @@ Search responses SHALL be RSS 2.0 XML using the Newznab namespace with a `<newzn
 - **WHEN** the aggregator responds to a valid search
 - **THEN** the response is HTTP 200 with valid RSS XML containing zero items
 - **AND** `newznab:response` reports `total="0"`
+
+#### Scenario: Envelope total includes unfetched upstream rows
+- **GIVEN** an indexer reports upstream total 200 but paging stops after fetching 100 unique rows
+- **WHEN** the aggregator responds
+- **THEN** the response contains 100 items with `limit=1000` sliced from fetched rows
+- **AND** `newznab:response` reports `total="200"`
 
 ### Requirement: Newznab XML error format
 All error responses on `/api` SHALL be Newznab XML with an XML declaration and a single `<error code="..." description="..."/>` element. Authentication failures use code 100, missing or invalid parameters use code 200, and grab or upstream failures use code 900. Error responses MUST NOT return HTML or JSON bodies.
