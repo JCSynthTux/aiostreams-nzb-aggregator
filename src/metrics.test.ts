@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   createAggregatorMetrics,
   createRegistry,
+  DEFAULT_HISTOGRAM_BUCKETS,
   UPSTREAM_ERROR_REASONS,
   UPSTREAM_STATUSES,
 } from "./metrics";
@@ -32,6 +33,44 @@ test("fresh registry renders unlabeled counters at zero and HELP/TYPE lines", ()
   expect(rendered).toContain('aggregator_search_duration_seconds_bucket{le="+Inf"} 0');
   expect(rendered).toContain("aggregator_search_duration_seconds_sum 0");
   expect(rendered).toContain("aggregator_search_duration_seconds_count 0");
+});
+
+test("default histogram buckets refine sub-second and low-second latencies", () => {
+  expect(DEFAULT_HISTOGRAM_BUCKETS).toEqual([
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 7.5, 10, 30,
+  ]);
+
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry, { indexers: ["alpha"] });
+  const rendered = registry.render();
+  for (const bucket of ["0.5", "0.75", "1", "1.5", "2", "3", "5", "7.5", "10", "30"]) {
+    expect(rendered).toContain(
+      `aggregator_grab_duration_seconds_bucket{indexer="alpha",le="${bucket}"} 0`,
+    );
+    expect(rendered).toContain(
+      `aggregator_indexer_request_duration_seconds_bucket{indexer="alpha",le="${bucket}"} 0`,
+    );
+    expect(rendered).toContain(`aggregator_search_duration_seconds_bucket{le="${bucket}"} 0`);
+  }
+
+  metrics.grabDurationSeconds.observe("alpha", 0.9);
+  const updated = registry.render();
+  expect(updated).toContain('aggregator_grab_duration_seconds_bucket{indexer="alpha",le="0.75"} 0');
+  expect(updated).toContain('aggregator_grab_duration_seconds_bucket{indexer="alpha",le="1"} 1');
+  expect(updated).toContain('aggregator_grab_duration_seconds_bucket{indexer="alpha",le="1.5"} 1');
+  expect(updated).toContain('aggregator_grab_duration_seconds_count{indexer="alpha"} 1');
+});
+
+test("grab duration and active gauge HELP text states metric semantics", () => {
+  const registry = createRegistry();
+  createAggregatorMetrics(registry);
+  const rendered = registry.render();
+  expect(rendered).toContain(
+    "# HELP aggregator_grab_duration_seconds Time in seconds from verified grab request to NZB stream start (upstream fetch, redirects, and response-prefix classification).",
+  );
+  expect(rendered).toContain(
+    "# HELP aggregator_active_upstream_requests Instantaneous number of in-flight upstream indexer requests; usually 0 at scrape time (use max_over_time to see peaks).",
+  );
 });
 
 test("configured indexers are pre-registered at zero for every histogram, counter, and gauge", () => {

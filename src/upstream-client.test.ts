@@ -226,6 +226,33 @@ test("active gauge reflects in-flight requests and returns to zero after complet
   }
 });
 
+test("active gauge reads at least 1 during a 300ms delayed upstream request", async () => {
+  const server = Bun.serve({
+    port: 0,
+    async fetch() {
+      await sleep(300);
+      return new Response("SLOW-BODY");
+    },
+  });
+  try {
+    const deps = makeDeps();
+    const indexer = makeIndexer(`http://127.0.0.1:${server.port}`, { timeoutMs: 2000 });
+    const pending = deps.client.fetchIndexer(
+      indexer,
+      new URL(`http://127.0.0.1:${server.port}/api`),
+      { timeoutMs: 2000 },
+    );
+    await sleep(100);
+    const inFlight = deps.registry.get("aggregator_active_upstream_requests", ["alpha"]);
+    expect(inFlight).toBeGreaterThanOrEqual(1);
+    const response = await pending;
+    expect(await readText(response.body)).toBe("SLOW-BODY");
+    expect(deps.registry.get("aggregator_active_upstream_requests", ["alpha"])).toBe(0);
+  } finally {
+    server.stop(true);
+  }
+});
+
 test("headers timeout throws UpstreamError timeout and records timeout metrics", async () => {
   const server = Bun.serve({
     port: 0,

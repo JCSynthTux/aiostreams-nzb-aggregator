@@ -35,8 +35,10 @@ export interface MetricsRegistry {
   get(name: string, labelValues?: LabelValues): number | undefined;
 }
 
+// Shared by request, grab, and search histograms. Extra boundaries between
+// 0.5s and 10s keep interpolated quantiles smooth for typical latencies.
 export const DEFAULT_HISTOGRAM_BUCKETS = [
-  0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30,
+  0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 7.5, 10, 30,
 ] as const;
 
 type MetricKind = "counter" | "gauge" | "histogram";
@@ -465,7 +467,7 @@ export function createAggregatorMetrics(
   );
   const activeUpstream = registry.gauge(
     "aggregator_active_upstream_requests",
-    "Number of currently in-flight upstream indexer requests.",
+    "Instantaneous number of in-flight upstream indexer requests; usually 0 at scrape time (use max_over_time to see peaks).",
     ["indexer"],
   );
   const searchResults = registry.counter(
@@ -480,7 +482,7 @@ export function createAggregatorMetrics(
   );
   const grabDuration = registry.histogram(
     "aggregator_grab_duration_seconds",
-    "NZB grab fetch-to-stream duration in seconds.",
+    "Time in seconds from verified grab request to NZB stream start (upstream fetch, redirects, and response-prefix classification).",
     ["indexer"],
     DEFAULT_HISTOGRAM_BUCKETS,
   );
