@@ -12,7 +12,8 @@
       "!**/dist",
       "!**/node_modules",
       "!**/.agents",
-      "!**/openspec"
+      "!**/openspec",
+      "!**/docs/diagrams"
     ]
   },
   "formatter": {
