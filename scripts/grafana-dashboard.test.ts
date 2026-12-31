@@ -14,7 +14,9 @@ interface Panel {
   title: string;
   type: string;
   datasource?: { type?: string; uid?: string };
-  fieldConfig?: { defaults?: { min?: number; noValue?: string } };
+  fieldConfig?: {
+    defaults?: { min?: number; noValue?: string; custom?: { spanNulls?: boolean | number } };
+  };
   targets?: Target[];
 }
 
@@ -139,7 +141,15 @@ describe("Grafana dashboard", () => {
     for (const panel of dashboard.panels) {
       expect(panel.datasource).toEqual(expectedDatasource);
       expect(panel.targets?.length ?? 0).toBeGreaterThan(0);
-      expect(panel.fieldConfig?.defaults?.noValue).toBe("0");
+      const isLatency = panel.title.toLowerCase().includes("latency");
+      if (isLatency) {
+        // Latency panels carry the last quantile across quiet periods and show a gap only
+        // after the 30-minute window has no observations, so they do not force noValue "0".
+        expect(panel.fieldConfig?.defaults?.noValue).toBeUndefined();
+        expect(panel.fieldConfig?.defaults?.custom?.spanNulls).toBe(true);
+      } else {
+        expect(panel.fieldConfig?.defaults?.noValue).toBe("0");
+      }
       expect(panel.fieldConfig?.defaults?.min).toBe(0);
       for (const target of panel.targets ?? []) {
         expect(target.datasource).toEqual(expectedDatasource);
@@ -192,6 +202,27 @@ describe("Grafana dashboard", () => {
         expect(defined.has(metric)).toBe(true);
       }
     }
+  });
+
+  test("latency quantiles use a 30m window while rate panels stay at 5m", () => {
+    for (const { panel, target } of allPanelTargets()) {
+      const expr = target.expr ?? "";
+      const isLatency = panel.title.toLowerCase().includes("latency");
+      if (isLatency) {
+        expect(expr).toContain("histogram_quantile(");
+        expect(expr).toContain("[30m]");
+        expect(expr).not.toContain("[5m]");
+      } else if (expr.includes("histogram_quantile(")) {
+        throw new Error(`non-latency panel has histogram_quantile: ${panel.title}`);
+      }
+    }
+
+    const errorRatio = dashboard.panels.find(
+      (panel) => panel.title === "Upstream error ratio (5m)",
+    );
+    const errorRatioExpr = errorRatio?.targets?.[0]?.expr ?? "";
+    expect(errorRatioExpr).toContain("clamp_min(");
+    expect(errorRatioExpr).toContain("[5m]");
   });
 
   test("ConfigMap embeds the dashboard JSON verbatim with the Grafana label", () => {

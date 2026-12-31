@@ -283,7 +283,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(rate(aggregator_indexer_requests_total{status!=\"success\", instance=~\"$instance\", indexer=~\"$indexer\"}[5m])) / sum(rate(aggregator_indexer_requests_total{instance=~\"$instance\", indexer=~\"$indexer\"}[5m]))",
+              "expr": "sum(rate(aggregator_indexer_requests_total{status!=\"success\", instance=~\"$instance\", indexer=~\"$indexer\"}[5m])) / clamp_min(sum(rate(aggregator_indexer_requests_total{instance=~\"$instance\", indexer=~\"$indexer\"}[5m])), 1e-9)",
               "legendFormat": "__auto",
               "range": true,
               "refId": "A"
@@ -359,7 +359,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Total client search duration (all indexers, merge/dedup/sort/paginate), p50/p90/p99 over 5m.",
+          "description": "Total client search duration (all indexers, merge/dedup/sort/paginate), p50/p90/p99 over 30m. Quantiles over a 30-minute window; the line reflects the most recent requests and carries forward during quiet periods.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -386,7 +386,7 @@ data:
                   "type": "linear"
                 },
                 "showPoints": "never",
-                "spanNulls": false,
+                "spanNulls": true,
                 "stacking": {
                   "group": "A",
                   "mode": "none"
@@ -406,8 +406,7 @@ data:
                 ]
               },
               "unit": "s",
-              "min": 0,
-              "noValue": "0"
+              "min": 0
             },
             "overrides": []
           },
@@ -437,7 +436,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.5, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+              "expr": "histogram_quantile(0.5, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m])))",
               "legendFormat": "p50",
               "range": true,
               "refId": "A"
@@ -448,7 +447,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.9, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+              "expr": "histogram_quantile(0.9, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m])))",
               "legendFormat": "p90",
               "range": true,
               "refId": "B"
@@ -459,7 +458,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.99, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m])))",
               "legendFormat": "p99",
               "range": true,
               "refId": "C"
@@ -473,7 +472,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Upstream request duration (headers + body read) per indexer, p50 and p90 over 5m.",
+          "description": "Upstream request duration (headers + body read) per indexer, p50 and p90 over 30m. Quantiles over a 30-minute window; the line reflects the most recent requests and carries forward during quiet periods.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -500,7 +499,7 @@ data:
                   "type": "linear"
                 },
                 "showPoints": "never",
-                "spanNulls": false,
+                "spanNulls": true,
                 "stacking": {
                   "group": "A",
                   "mode": "none"
@@ -520,8 +519,7 @@ data:
                 ]
               },
               "unit": "s",
-              "min": 0,
-              "noValue": "0"
+              "min": 0
             },
             "overrides": []
           },
@@ -551,7 +549,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.5, sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket{indexer=~\"$indexer\", instance=~\"$instance\"}[5m])))",
+              "expr": "histogram_quantile(0.5, sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket{indexer=~\"$indexer\", instance=~\"$instance\"}[30m])))",
               "legendFormat": "{{indexer}} p50",
               "range": true,
               "refId": "A"
@@ -562,7 +560,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.9, sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket{indexer=~\"$indexer\", instance=~\"$instance\"}[5m])))",
+              "expr": "histogram_quantile(0.9, sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket{indexer=~\"$indexer\", instance=~\"$instance\"}[30m])))",
               "legendFormat": "{{indexer}} p90",
               "range": true,
               "refId": "B"
@@ -1066,7 +1064,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "NZB grab fetch-to-stream-start duration per indexer, p50/p90/p99 over 5m.",
+          "description": "NZB grab fetch-to-stream-start duration per indexer, p50/p90/p99 over 30m. Quantiles over a 30-minute window; the line reflects the most recent requests and carries forward during quiet periods.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1093,7 +1091,7 @@ data:
                   "type": "linear"
                 },
                 "showPoints": "never",
-                "spanNulls": false,
+                "spanNulls": true,
                 "stacking": {
                   "group": "A",
                   "mode": "none"
@@ -1113,8 +1111,7 @@ data:
                 ]
               },
               "unit": "s",
-              "min": 0,
-              "noValue": "0"
+              "min": 0
             },
             "overrides": []
           },
@@ -1144,7 +1141,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.5, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[5m])))",
+              "expr": "histogram_quantile(0.5, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[30m])))",
               "legendFormat": "p50",
               "range": true,
               "refId": "A"
@@ -1155,7 +1152,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.9, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[5m])))",
+              "expr": "histogram_quantile(0.9, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[30m])))",
               "legendFormat": "p90",
               "range": true,
               "refId": "B"
@@ -1166,7 +1163,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.99, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[5m])))",
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[30m])))",
               "legendFormat": "p99",
               "range": true,
               "refId": "C"
