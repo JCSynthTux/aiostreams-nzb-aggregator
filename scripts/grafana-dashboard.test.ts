@@ -12,12 +12,15 @@ interface Target {
 interface Panel {
   id: number;
   title: string;
+  description?: string;
   type: string;
   datasource?: { type?: string; uid?: string };
   fieldConfig?: {
     defaults?: {
       min?: number;
       noValue?: string;
+      unit?: string;
+      decimals?: number;
       mappings?: Array<{ type?: string; options?: Record<string, { text?: string }> }>;
       custom?: { spanNulls?: boolean | number };
     };
@@ -227,16 +230,33 @@ describe("Grafana dashboard", () => {
     }
   });
 
-  test("latency quantiles use a 30m window while rate panels stay at 5m", () => {
-    for (const { panel, target } of allPanelTargets()) {
-      const expr = target.expr ?? "";
-      const isLatency = panel.title.toLowerCase().includes("latency");
-      if (isLatency) {
+  test("latency quantiles guard NaN and use 30m/1h windows with units and decimals", () => {
+    const latencyPanels = dashboard.panels.filter((panel) =>
+      panel.title.toLowerCase().includes("latency"),
+    );
+    expect(latencyPanels.length).toBe(3);
+    for (const panel of latencyPanels) {
+      expect(panel.type).toBe("timeseries");
+      expect(panel.fieldConfig?.defaults?.unit).toBe("s");
+      expect(panel.fieldConfig?.defaults?.decimals).toBe(2);
+      const isGrab = panel.title.startsWith("Grab latency");
+      for (const target of panel.targets ?? []) {
+        const expr = target.expr ?? "";
         expect(expr).toContain("histogram_quantile(");
-        expect(expr).toContain("[30m]");
+        expect(expr.endsWith(">= 0")).toBe(true);
         expect(expr).not.toContain("[5m]");
-      } else if (expr.includes("histogram_quantile(")) {
-        throw new Error(`non-latency panel has histogram_quantile: ${panel.title}`);
+        if (isGrab) {
+          expect(expr).toContain("[1h]");
+          expect(expr).not.toContain("[30m]");
+        } else {
+          expect(expr).toContain("[30m]");
+          expect(expr).not.toContain("[1h]");
+        }
+      }
+    }
+    for (const { panel, target } of allPanelTargets()) {
+      if (!panel.title.toLowerCase().includes("latency")) {
+        expect(target.expr ?? "").not.toContain("histogram_quantile(");
       }
     }
 
@@ -246,6 +266,29 @@ describe("Grafana dashboard", () => {
     const errorRatioExpr = errorRatio?.targets?.[0]?.expr ?? "";
     expect(errorRatioExpr).toContain("clamp_min(");
     expect(errorRatioExpr).toContain("[5m]");
+  });
+
+  test("active upstream request panels show five-minute peaks", () => {
+    const peakStat = dashboard.panels.find((panel) => panel.title === "Peak in-flight (5m)");
+    expect(peakStat?.type).toBe("stat");
+    expect(peakStat?.targets?.[0]?.expr).toBe(
+      'sum(max_over_time(aggregator_active_upstream_requests{instance=~"$instance", indexer=~"$indexer"}[5m]))',
+    );
+
+    const perIndexer = dashboard.panels.find(
+      (panel) => panel.title === "Peak in-flight upstream requests per indexer (5m)",
+    );
+    expect(perIndexer?.type).toBe("timeseries");
+    expect(perIndexer?.targets?.[0]?.expr).toBe(
+      'sum by (indexer) (max_over_time(aggregator_active_upstream_requests{instance=~"$instance", indexer=~"$indexer"}[5m]))',
+    );
+
+    for (const panel of [peakStat, perIndexer]) {
+      const description = panel?.description ?? "";
+      expect(description.toLowerCase()).toContain("instantaneous");
+      expect(description).toContain("max_over_time");
+      expect(description).toContain("last 5 minutes");
+    }
   });
 
   test("unlimited quota targets are excluded from percentage panels and shown as unlimited in the limits table", () => {

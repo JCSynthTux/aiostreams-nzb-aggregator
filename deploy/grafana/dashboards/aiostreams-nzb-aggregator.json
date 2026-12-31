@@ -283,7 +283,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Number of upstream indexer requests currently in flight.",
+      "description": "Peak number of upstream indexer requests in flight during the last 5 minutes (max_over_time of the instantaneous gauge). The gauge is usually 0 at scrape time because upstream requests complete in under a second.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -331,13 +331,13 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(aggregator_active_upstream_requests{instance=~\"$instance\", indexer=~\"$indexer\"})",
+          "expr": "sum(max_over_time(aggregator_active_upstream_requests{instance=~\"$instance\", indexer=~\"$indexer\"}[5m]))",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Active upstream requests",
+      "title": "Peak in-flight (5m)",
       "type": "stat"
     },
     {
@@ -345,7 +345,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Total client search duration (all indexers, merge/dedup/sort/paginate), p50/p90/p99 over 30m. Quantiles over a 30-minute window; the line reflects the most recent requests and carries forward during quiet periods.",
+      "description": "Total client search duration (all indexers, merge/dedup/sort/paginate), p50/p90/p99 over 30m. Quantiles use a 30-minute rate window; the >= 0 filter drops NaN when a window has no observations and spanNulls carries the last known value across quiet periods.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -392,7 +392,8 @@
             ]
           },
           "unit": "s",
-          "min": 0
+          "min": 0,
+          "decimals": 2
         },
         "overrides": []
       },
@@ -422,7 +423,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m]))) >= 0",
           "legendFormat": "p50",
           "range": true,
           "refId": "A"
@@ -433,7 +434,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m]))) >= 0",
           "legendFormat": "p90",
           "range": true,
           "refId": "B"
@@ -444,7 +445,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(aggregator_search_duration_seconds_bucket{instance=~\"$instance\"}[30m]))) >= 0",
           "legendFormat": "p99",
           "range": true,
           "refId": "C"
@@ -458,7 +459,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Upstream request duration (headers + body read) per indexer, p50 and p90 over 30m. Quantiles over a 30-minute window; the line reflects the most recent requests and carries forward during quiet periods.",
+      "description": "Upstream request duration (headers + body read) per indexer, p50 and p90 over 30m. Quantiles use a 30-minute rate window; the >= 0 filter drops NaN when a window has no observations and spanNulls carries the last known value across quiet periods.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -505,7 +506,8 @@
             ]
           },
           "unit": "s",
-          "min": 0
+          "min": 0,
+          "decimals": 2
         },
         "overrides": []
       },
@@ -535,7 +537,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket{indexer=~\"$indexer\", instance=~\"$instance\"}[30m])))",
+          "expr": "histogram_quantile(0.5, sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket{indexer=~\"$indexer\", instance=~\"$instance\"}[30m]))) >= 0",
           "legendFormat": "{{indexer}} p50",
           "range": true,
           "refId": "A"
@@ -546,7 +548,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket{indexer=~\"$indexer\", instance=~\"$instance\"}[30m])))",
+          "expr": "histogram_quantile(0.9, sum by (le, indexer) (rate(aggregator_indexer_request_duration_seconds_bucket{indexer=~\"$indexer\", instance=~\"$instance\"}[30m]))) >= 0",
           "legendFormat": "{{indexer}} p90",
           "range": true,
           "refId": "B"
@@ -1050,7 +1052,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "NZB grab fetch-to-stream-start duration per indexer, p50/p90/p99 over 30m. Quantiles over a 30-minute window; the line reflects the most recent requests and carries forward during quiet periods.",
+      "description": "Time from verified grab request to NZB stream start (quota check, upstream fetch/redirects, response-prefix classification; excludes the remaining body stream), p50/p90/p99 over 1h. Grabs are sparse, so a 1-hour rate window reduces empty windows; the >= 0 filter drops NaN when there are no observations and spanNulls carries the last known value across gaps.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1097,7 +1099,8 @@
             ]
           },
           "unit": "s",
-          "min": 0
+          "min": 0,
+          "decimals": 2
         },
         "overrides": []
       },
@@ -1127,7 +1130,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[30m])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[1h]))) >= 0",
           "legendFormat": "p50",
           "range": true,
           "refId": "A"
@@ -1138,7 +1141,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[30m])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[1h]))) >= 0",
           "legendFormat": "p90",
           "range": true,
           "refId": "B"
@@ -1149,7 +1152,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[30m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(aggregator_grab_duration_seconds_bucket{instance=~\"$instance\", indexer=~\"$indexer\"}[1h]))) >= 0",
           "legendFormat": "p99",
           "range": true,
           "refId": "C"
@@ -1163,7 +1166,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "In-flight upstream requests per indexer.",
+      "description": "Peak in-flight upstream requests per indexer over the last 5 minutes (max_over_time of the instantaneous gauge, summed across selected instances). The instantaneous gauge is usually 0 at scrape time because upstream requests complete in under a second; this shows sampled concurrency peaks.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1241,13 +1244,13 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (indexer) (aggregator_active_upstream_requests{instance=~\"$instance\", indexer=~\"$indexer\"})",
+          "expr": "sum by (indexer) (max_over_time(aggregator_active_upstream_requests{instance=~\"$instance\", indexer=~\"$indexer\"}[5m]))",
           "legendFormat": "{{indexer}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Active upstream requests per indexer",
+      "title": "Peak in-flight upstream requests per indexer (5m)",
       "type": "timeseries"
     },
     {
