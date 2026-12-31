@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.9.0] - 2026-12-31
+
+### Added
+
+- **quotas:** track per-indexer API and NZB quotas in Redis with auto-disable ([6938e71](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/6938e71e49a9f975cb6830b057ea6e7c6c7bfe1f))
+
+### Other
+
+<details>
+<summary>Other changes</summary>
+
+- **diagrams:** add archify diagrams for architecture and quota flow ([907ec99](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/907ec99c7d26e14f1bc8f354a43af9eb2cd2977b))
+
+</details>
+
 ## [0.8.0] - 2026-12-31
 
 ### Added
