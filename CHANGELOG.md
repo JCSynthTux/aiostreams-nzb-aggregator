@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.7.1] - 2026-12-31
+
+### Fixed
+
+- **observability:** carry latency forward across idle periods in dashboard ([47c6204](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/47c620497e8923a6f368e67bef4e0a0bc1809572))
+- **caps:** correct Newznab category table and extend default categories ([0aaca25](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/0aaca256eea285f3f746c970696fbcf60debc635))
+- **metrics:** pre-register histogram and counter series at zero ([1c0300f](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/1c0300f039583b1213ceefe7b073b8bca6e4aa98))
+
 ## [0.7.0] - 2026-12-30
 
 ### Added
