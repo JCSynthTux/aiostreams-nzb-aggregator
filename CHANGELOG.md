@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.8.0] - 2026-12-31
+
+### Added
+
+- **search:** depth-aware upstream paging with honest totals ([a7e40bd](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/a7e40bd58e3f19f87d2037951c0cbfdd6e074a56))
+
 ## [0.7.1] - 2026-12-31
 
 ### Fixed
