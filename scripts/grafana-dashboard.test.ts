@@ -319,14 +319,14 @@ describe("Grafana dashboard", () => {
       "Upstream latency per indexer (p50 / p90)": 7,
       "Requests by indexer and status": 8,
       "Errors by indexer and reason": 9,
-      "Results per indexer": 10,
+      "Results per indexer (per 5m)": 10,
       "Results share by indexer (24h)": 11,
       "Grabs by indexer (24h)": 12,
       "Grab rate per indexer": 13,
       "Grab latency (p50 / p90 / p99)": 14,
       "Errors table (24h)": 16,
-      "API quota used (%)": 18,
-      "NZB quota used (%)": 19,
+      "API quota used (%) — limited indexers": 18,
+      "NZB quota used (%) — limited indexers": 19,
       "Quota exhausted": 20,
       "Quota store up": 21,
       "Resets at": 22,
@@ -408,8 +408,16 @@ describe("Grafana dashboard", () => {
     expect(latencyPanels.length).toBe(3);
     for (const panel of latencyPanels) {
       expect(panel.type).toBe("timeseries");
+      // Defaults keep Grafana's "s" unit; the override pins the displayed unit to fixed
+      // seconds so legends and axes do not mix "ms" and "s" values.
       expect(panel.fieldConfig?.defaults?.unit).toBe("s");
       expect(panel.fieldConfig?.defaults?.decimals).toBe(2);
+      const unitOverride = panel.fieldConfig?.overrides?.find(
+        (entry) => entry.matcher?.id === "byRegexp" && entry.matcher.options === "/.*/",
+      );
+      expect(unitOverride?.properties?.[0]?.id).toBe("unit");
+      expect(unitOverride?.properties?.[0]?.value).toBe("suffix:s");
+      expect(panel.description?.toLowerCase()).toContain("fixed seconds");
       const isGrab = panel.title.startsWith("Grab latency");
       for (const target of panel.targets ?? []) {
         const expr = target.expr ?? "";
@@ -473,6 +481,13 @@ describe("Grafana dashboard", () => {
     expect(concurrency?.fieldConfig?.defaults?.unit).toBe("short");
     expect(concurrency?.fieldConfig?.defaults?.min).toBe(0);
     expect(concurrency?.fieldConfig?.defaults?.decimals).toBe(0);
+    // Grafana 11's barchart does not pass field decimals to its axis tick filter, so an
+    // override clears decimals on the value field; this avoids duplicate rounded tick labels.
+    const decimalsOverride = concurrency?.fieldConfig?.overrides?.find(
+      (entry) => entry.matcher?.id === "byName" && entry.matcher.options === "Value",
+    );
+    expect(decimalsOverride?.properties?.[0]?.id).toBe("decimals");
+    expect(decimalsOverride?.properties?.[0]?.value).toBeNull();
 
     for (const panel of [peakStat, concurrency]) {
       const description = panel?.description ?? "";
@@ -526,6 +541,12 @@ describe("Grafana dashboard", () => {
     expect(exhausted?.targets?.[0]?.expr).toContain("aggregator_indexer_quota_exhausted");
     expect(exhausted?.targets?.[0]?.expr).toContain("== 1");
     expect(exhausted?.targets?.[0]?.instant).toBe(true);
+    const exhaustedMapping = exhausted?.fieldConfig?.defaults?.mappings?.[0];
+    expect(exhaustedMapping?.type).toBe("value");
+    expect(exhaustedMapping?.options?.["1"]?.text).toBe("EXHAUSTED");
+    expect(exhaustedMapping?.options?.["1"]?.color).toBe(semanticColors.red);
+    expect(exhaustedMapping?.options?.["0"]?.text).toBe("OK");
+    expect(exhaustedMapping?.options?.["0"]?.color).toBe(semanticColors.green);
 
     const resets = dashboard.panels.find((panel) => panel.title === "Resets at");
     expect(resets?.type).toBe("table");
@@ -574,7 +595,10 @@ describe("Grafana dashboard", () => {
       }
     }
 
-    for (const title of ["API quota used (%)", "NZB quota used (%)"]) {
+    for (const title of [
+      "API quota used (%) — limited indexers",
+      "NZB quota used (%) — limited indexers",
+    ]) {
       const panel = dashboard.panels.find((entry) => entry.title === title);
       expect(panel?.type).toBe("bargauge");
       expect(panel?.fieldConfig?.defaults?.unit).toBe("percentunit");
@@ -588,9 +612,13 @@ describe("Grafana dashboard", () => {
   });
 
   test("unlimited quota targets are excluded from percentage panels and shown as unlimited in the limits table", () => {
-    for (const title of ["API quota used (%)", "NZB quota used (%)"]) {
+    for (const title of [
+      "API quota used (%) — limited indexers",
+      "NZB quota used (%) — limited indexers",
+    ]) {
       const panel = dashboard.panels.find((entry) => entry.title === title);
       expect(panel).toBeDefined();
+      expect(panel?.description).toContain("Unlimited indexers are omitted; see Quota limits.");
       const expr = panel?.targets?.[0]?.expr ?? "";
       expect(expr).toContain("aggregator_indexer_quota_used");
       expect(expr).toContain("aggregator_indexer_quota_limit");
@@ -616,6 +644,45 @@ describe("Grafana dashboard", () => {
     const organize = limits?.transformations?.find((entry) => entry.id === "organize");
     expect(JSON.stringify(organize?.options)).toContain('"Limit"');
     expect(JSON.stringify(organize?.options)).toContain('"Used"');
+  });
+
+  test("count totals are rounded to honest integers and the errors table is tall enough for all rows", () => {
+    const countPanels: Array<[string, string]> = [
+      [
+        "Searches (24h)",
+        'round(sum(increase(aggregator_searches_total{instance=~"$instance"}[24h])))',
+      ],
+      [
+        "NZB grabs (24h)",
+        'round(sum(increase(aggregator_grabs_total{instance=~"$instance", indexer=~"$indexer"}[24h])))',
+      ],
+      [
+        "Results share by indexer (24h)",
+        'round(sum by (indexer) (increase(aggregator_search_results_total{instance=~"$instance", indexer=~"$indexer"}[24h])))',
+      ],
+      [
+        "Grabs by indexer (24h)",
+        'round(topk(10, sum by (indexer) (increase(aggregator_grabs_total{instance=~"$instance", indexer=~"$indexer"}[24h]))))',
+      ],
+      [
+        "Results per indexer (per 5m)",
+        'round(sum by (indexer) (increase(aggregator_search_results_total{instance=~"$instance", indexer=~"$indexer"}[5m])))',
+      ],
+      [
+        "Errors table (24h)",
+        'round(sum by (indexer, reason) (increase(aggregator_indexer_errors_total{instance=~"$instance", indexer=~"$indexer"}[24h])))',
+      ],
+    ];
+    for (const [title, expr] of countPanels) {
+      const panel = dashboard.panels.find((entry) => entry.title === title);
+      expect(panel).toBeDefined();
+      expect(panel?.targets?.[0]?.expr).toBe(expr);
+      expect(panel?.fieldConfig?.defaults?.decimals).toBe(0);
+    }
+
+    // 3 indexers x 5 error reasons = 15 rows; at ~33px per row this needs h=17 (638px).
+    const errorsTable = dashboard.panels.find((panel) => panel.title === "Errors table (24h)");
+    expect(errorsTable?.gridPos?.h).toBeGreaterThanOrEqual(17);
   });
 
   test("ConfigMap embeds the dashboard JSON verbatim with the Grafana label", () => {

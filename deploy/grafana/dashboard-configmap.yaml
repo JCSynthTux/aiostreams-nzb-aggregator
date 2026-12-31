@@ -103,7 +103,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(increase(aggregator_searches_total{instance=~\"$instance\"}[24h]))",
+              "expr": "round(sum(increase(aggregator_searches_total{instance=~\"$instance\"}[24h])))",
               "legendFormat": "__auto",
               "range": true,
               "refId": "A"
@@ -166,7 +166,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(increase(aggregator_grabs_total{instance=~\"$instance\", indexer=~\"$indexer\"}[24h]))",
+              "expr": "round(sum(increase(aggregator_grabs_total{instance=~\"$instance\", indexer=~\"$indexer\"}[24h])))",
               "legendFormat": "__auto",
               "range": true,
               "refId": "A"
@@ -510,7 +510,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Total client search duration (all indexers, merge/dedup/sort/paginate), p50/p90/p99 over 30m. Quantiles use a 30-minute rate window; the >= 0 filter drops NaN when a window has no observations and spanNulls carries the last known value across quiet periods.",
+          "description": "Total client search duration (all indexers, merge/dedup/sort/paginate), p50/p90/p99 over 30m. Quantiles use a 30-minute rate window; the >= 0 filter drops NaN when a window has no observations and spanNulls carries the last known value across quiet periods. Values are displayed in fixed seconds.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -560,7 +560,20 @@ data:
               "min": 0,
               "decimals": 2
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "/.*/"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "suffix:s"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -624,7 +637,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Parsed upstream search items per indexer before deduplication and mapping drops, 5m rate.",
+          "description": "Parsed upstream search items per indexer before deduplication and mapping drops, integer increase over the last 5 minutes.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -670,9 +683,10 @@ data:
                   }
                 ]
               },
-              "unit": "reqps",
+              "unit": "short",
               "min": 0,
-              "noValue": "0"
+              "noValue": "0",
+              "decimals": 0
             },
             "overrides": []
           },
@@ -702,13 +716,13 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum by (indexer) (rate(aggregator_search_results_total{instance=~\"$instance\", indexer=~\"$indexer\"}[5m]))",
+              "expr": "round(sum by (indexer) (increase(aggregator_search_results_total{instance=~\"$instance\", indexer=~\"$indexer\"}[5m])))",
               "legendFormat": "{{indexer}}",
               "range": true,
               "refId": "A"
             }
           ],
-          "title": "Results per indexer",
+          "title": "Results per indexer (per 5m)",
           "type": "timeseries"
         },
         {
@@ -716,7 +730,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Parsed upstream search items per indexer over the last 24h (increase, before deduplication).",
+          "description": "Parsed upstream search items per indexer over the last 24h (rounded increase, before deduplication).",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -734,7 +748,8 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "decimals": 0
             },
             "overrides": []
           },
@@ -763,7 +778,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum by (indexer) (increase(aggregator_search_results_total{instance=~\"$instance\", indexer=~\"$indexer\"}[24h]))",
+              "expr": "round(sum by (indexer) (increase(aggregator_search_results_total{instance=~\"$instance\", indexer=~\"$indexer\"}[24h])))",
               "legendFormat": "__auto",
               "range": true,
               "refId": "A"
@@ -1118,7 +1133,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Upstream request duration (headers + body read) per indexer, p50 and p90 over 30m. Quantiles use a 30-minute rate window; the >= 0 filter drops NaN when a window has no observations and spanNulls carries the last known value across quiet periods.",
+          "description": "Upstream request duration (headers + body read) per indexer, p50 and p90 over 30m. Quantiles use a 30-minute rate window; the >= 0 filter drops NaN when a window has no observations and spanNulls carries the last known value across quiet periods. Values are displayed in fixed seconds.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1168,7 +1183,20 @@ data:
               "min": 0,
               "decimals": 2
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "/.*/"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "suffix:s"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -1262,7 +1290,20 @@ data:
               },
               "unit": "short"
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Value"
+                },
+                "properties": [
+                  {
+                    "id": "decimals",
+                    "value": null
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -1325,7 +1366,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Successful NZB grabs per indexer over the last 24h (increase); shows which indexer is used most for pulling NZBs.",
+          "description": "Successful NZB grabs per indexer over the last 24h (rounded increase); shows which indexer is used most for pulling NZBs.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1343,7 +1384,8 @@ data:
                   }
                 ]
               },
-              "unit": "short"
+              "unit": "short",
+              "decimals": 0
             },
             "overrides": []
           },
@@ -1372,7 +1414,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "topk(10, sum by (indexer) (increase(aggregator_grabs_total{instance=~\"$instance\", indexer=~\"$indexer\"}[24h])))",
+              "expr": "round(topk(10, sum by (indexer) (increase(aggregator_grabs_total{instance=~\"$instance\", indexer=~\"$indexer\"}[24h]))))",
               "legendFormat": "__auto",
               "range": true,
               "refId": "A"
@@ -1478,7 +1520,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Time from verified grab request to NZB stream start (quota check, upstream fetch/redirects, response-prefix classification; excludes the remaining body stream), p50/p90/p99 over 1h. Grabs are sparse, so a 1-hour rate window reduces empty windows; the >= 0 filter drops NaN when there are no observations and spanNulls carries the last known value across gaps.",
+          "description": "Time from verified grab request to NZB stream start (quota check, upstream fetch/redirects, response-prefix classification; excludes the remaining body stream), p50/p90/p99 over 1h. Grabs are sparse, so a 1-hour rate window reduces empty windows; the >= 0 filter drops NaN when there are no observations and spanNulls carries the last known value across gaps. Values are displayed in fixed seconds.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1528,7 +1570,20 @@ data:
               "min": 0,
               "decimals": 2
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "/.*/"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "suffix:s"
+                  }
+                ]
+              }
+            ]
           },
           "gridPos": {
             "h": 8,
@@ -1605,7 +1660,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Current API quota consumption as a percentage of the configured limit per indexer. Unlimited (+Inf) limits are omitted.",
+          "description": "Current API quota consumption as a percentage of the configured limit per indexer. Unlimited indexers are omitted; see Quota limits.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1667,7 +1722,7 @@ data:
               "refId": "A"
             }
           ],
-          "title": "API quota used (%)",
+          "title": "API quota used (%) — limited indexers",
           "type": "bargauge"
         },
         {
@@ -1675,7 +1730,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Current NZB download quota consumption as a percentage of the configured limit per indexer. Unlimited (+Inf) limits are omitted.",
+          "description": "Current NZB download quota consumption as a percentage of the configured limit per indexer. Unlimited indexers are omitted; see Quota limits.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1737,7 +1792,7 @@ data:
               "refId": "A"
             }
           ],
-          "title": "NZB quota used (%)",
+          "title": "NZB quota used (%) — limited indexers",
           "type": "bargauge"
         },
         {
@@ -1745,13 +1800,29 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Indexers whose quota is currently exhausted (series value 1). Exhausted indexers are skipped until the quota window resets.",
+          "description": "Indexers whose quota is currently exhausted (1 = EXHAUSTED, 0 = OK). Exhausted indexers are skipped until the quota window resets.",
           "fieldConfig": {
             "defaults": {
               "color": {
                 "mode": "thresholds"
               },
-              "mappings": [],
+              "mappings": [
+                {
+                  "options": {
+                    "0": {
+                      "text": "OK",
+                      "color": "#73BF69",
+                      "index": 0
+                    },
+                    "1": {
+                      "text": "EXHAUSTED",
+                      "color": "#F2495C",
+                      "index": 1
+                    }
+                  },
+                  "type": "value"
+                }
+              ],
               "thresholds": {
                 "mode": "absolute",
                 "steps": [
@@ -2119,7 +2190,7 @@ data:
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Upstream and mapping errors per indexer and reason over the last 24h (increase), instant table.",
+          "description": "Upstream and mapping errors per indexer and reason over the last 24h (rounded increase), instant table.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -2144,12 +2215,13 @@ data:
               },
               "unit": "short",
               "min": 0,
-              "noValue": "0"
+              "noValue": "0",
+              "decimals": 0
             },
             "overrides": []
           },
           "gridPos": {
-            "h": 8,
+            "h": 17,
             "w": 12,
             "x": 0,
             "y": 82
@@ -2172,7 +2244,7 @@ data:
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum by (indexer, reason) (increase(aggregator_indexer_errors_total{instance=~\"$instance\", indexer=~\"$indexer\"}[24h]))",
+              "expr": "round(sum by (indexer, reason) (increase(aggregator_indexer_errors_total{instance=~\"$instance\", indexer=~\"$indexer\"}[24h])))",
               "legendFormat": "__auto",
               "range": false,
               "refId": "A",
