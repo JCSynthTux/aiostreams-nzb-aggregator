@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.10.0] - 2026-12-31
+
+### Added
+
+- **quotas:** support unlimited indexers and units ([634890f](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/634890f5f8518b9afca81bc9c241e465087df4b7))
+
 ## [0.9.0] - 2026-12-31
 
 ### Added
