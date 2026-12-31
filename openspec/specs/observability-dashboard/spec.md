@@ -7,7 +7,7 @@ Defines the bundled Grafana dashboard and provisioning artifacts for the aggrega
 ## Requirements
 
 ### Requirement: Bundled Grafana dashboard
-The repository SHALL include a Grafana 10/11 dashboard JSON at `deploy/grafana/dashboards/aiostreams-nzb-aggregator.json` with schemaVersion 39+, uid `aiostreams-nzb-aggregator`, refresh `30s`, and time range `now-6h` to `now`, covering searches, latency, per-indexer requests/errors/results/grabs, active requests, and a 24h error table. Every panel MUST set `min: 0`; non-latency panels MUST set `noValue: "0"`, while latency panels MUST set `custom.spanNulls: true` and use a 30m quantile window.
+The repository SHALL include a Grafana 10/11 dashboard JSON at `deploy/grafana/dashboards/aiostreams-nzb-aggregator.json` with schemaVersion 39+, uid `aiostreams-nzb-aggregator`, refresh `30s`, and time range `now-6h` to `now`, covering searches, latency, per-indexer requests/errors/results/grabs, active requests, and a 24h error table. Every panel MUST set `min: 0`; non-latency panels MUST set `noValue: "0"`, while latency panels MUST set `custom.spanNulls: true`.
 
 #### Scenario: Dashboard metadata and coverage
 - **GIVEN** the bundled dashboard JSON
@@ -25,7 +25,6 @@ The repository SHALL include a Grafana 10/11 dashboard JSON at `deploy/grafana/d
 - **GIVEN** the bundled dashboard JSON
 - **WHEN** every latency panel's field configuration, options, and queries are inspected
 - **THEN** `fieldConfig.defaults.min` is `0`, `fieldConfig.defaults.noValue` is unset, and `fieldConfig.defaults.custom.spanNulls` is `true`
-- **AND** every `histogram_quantile` query uses a `[30m]` rate window and no latency panel uses `[5m]`
 - **AND** timeseries panels retain their legends
 
 ### Requirement: Dashboard metric queries
@@ -64,9 +63,32 @@ The repository SHALL include Grafana provisioning examples at `deploy/grafana/pr
 - **AND** the dashboard provider points at `/var/lib/grafana/dashboards`
 
 ### Requirement: Dashboard documentation
-Documentation SHALL describe importing the dashboard through the Grafana UI, provisioning it via files, and loading it through the kube-prometheus-stack sidecar or ConfigMap.
+Documentation SHALL describe importing the dashboard through the Grafana UI, provisioning it via files, and loading it through the kube-prometheus-stack sidecar or ConfigMap. Documentation MUST also explain the latency quantile windows (30m search/upstream, 1h grab), the `>= 0` NaN guard, the default histogram bucket boundaries, and why the instantaneous active-requests gauge is usually 0 at scrape time with `max_over_time` as the way to observe peaks.
 
 #### Scenario: Documentation covers provisioning options
 - **GIVEN** the repository documentation
 - **WHEN** `docs/observability.md` and `deploy/grafana/README.md` are read
 - **THEN** they describe UI import, file provisioning, and the `grafana_dashboard: "1"` kube-prometheus-stack sidecar
+
+#### Scenario: Documentation explains latency windows and active gauge
+- **GIVEN** `docs/observability.md`
+- **WHEN** the histogram, dashboard, and active-gauge sections are read
+- **THEN** it lists the default histogram buckets and states that grab duration ends at NZB stream start
+- **AND** it documents the `>= 0` NaN guard, the 30m/1h latency windows, and the `max_over_time` peak query for the instantaneous active-requests gauge
+
+### Requirement: Latency and active-request panel queries
+The dashboard's latency panels SHALL set `unit: "s"` and `decimals: 2`, use 30m rate windows for search and upstream latency and a 1h rate window for grab latency, and end every `histogram_quantile` expression with `>= 0` to filter NaN. Active-upstream-request panels SHALL show 5-minute peaks using `max_over_time(...[5m])` of the gauge.
+
+#### Scenario: Latency queries guard NaN and use per-panel windows
+- **GIVEN** the bundled dashboard JSON
+- **WHEN** latency panel queries are inspected
+- **THEN** every latency query ends with `>= 0`
+- **AND** search and upstream latency queries use `[30m]`, the grab latency query uses `[1h]`, and no latency query uses `[5m]`
+- **AND** each latency panel sets `unit: "s"` and `decimals: 2`
+
+#### Scenario: Active-request panels show five-minute peaks
+- **GIVEN** the bundled dashboard JSON
+- **WHEN** the active-request panel queries and descriptions are inspected
+- **THEN** the per-indexer panel uses `sum by (indexer) (max_over_time(aggregator_active_upstream_requests{...}[5m]))`
+- **AND** the summary stat is titled `Peak in-flight (5m)` and uses `sum(max_over_time(aggregator_active_upstream_requests{...}[5m]))`
+- **AND** both descriptions explain that the gauge is instantaneous, usually 0 at scrape time, and that the panels show 5-minute peaks
