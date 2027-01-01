@@ -763,10 +763,8 @@ test("season and episode query forms and row matching", async () => {
 
   const gps = requests[0].url.searchParams.get("gps") ?? "";
   expect(requests[0].url.searchParams.has("fil")).toBe(false);
-  expect(gps).toContain("S01E02");
-  expect(gps).toContain("1x02");
-  expect(gps).toContain("02");
-  expect(gps).toContain("Fake Show");
+  expect(gps).toBe("Fake Show (S01E02 | 1x02 | 02 | 2)");
+  expect(gps).not.toMatch(/\bOR\b/u);
   expect(result.items.map((item) => item.title)).toEqual([
     "Fake.Show.S01E02.1080p.WEB-DL-GRP.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegmen.mkv",
     "Fake.Show.1x02.720p.HDTV-GRP.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.Fak.mkv",

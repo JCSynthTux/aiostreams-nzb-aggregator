@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   buildEasynewsNzbForm,
+  buildEasynewsQuery,
   createEasynewsClient,
   EASYNEWS_SERVICE_ORIGIN,
   EasynewsError,
@@ -136,6 +137,40 @@ test("file-name search mode sends fil and never gps", async () => {
   expect(params.has("gps")).toBe(false);
   expect(params.get("pby")).toBe("100");
   expect(params.get("pno")).toBe("1");
+});
+
+test("season and episode query joins every enumerated form with the EasyNews pipe operator", () => {
+  const query = buildEasynewsQuery({ q: "Cyberpunk Edgerunners", season: "2", ep: "2" });
+  expect(query).toBe("Cyberpunk Edgerunners (S02E02 | 2x02 | 02 | 2)");
+  expect(query).not.toMatch(/\bOR\b/u);
+});
+
+test("season-only query joins its form with the EasyNews pipe operator", () => {
+  const query = buildEasynewsQuery({ q: "Fake Show", season: "2" });
+  expect(query).toBe("Fake Show (S02)");
+  expect(query).not.toMatch(/\bOR\b/u);
+});
+
+test("episode-only query joins every enumerated form with the EasyNews pipe operator", () => {
+  const query = buildEasynewsQuery({ q: "Fake Show", ep: "2" });
+  expect(query).toBe("Fake Show (E02 | 02 | 2)");
+  expect(query).not.toMatch(/\bOR\b/u);
+});
+
+test("query without season or episode emits no alternation group", () => {
+  expect(buildEasynewsQuery({ q: "Fake Show" })).toBe("Fake Show");
+  expect(buildEasynewsQuery({ q: "Fake Show", season: " ", ep: "" })).toBe("Fake Show");
+  expect(buildEasynewsQuery({ q: "Fake Show", year: "2024" })).toBe("Fake Show 2024");
+  expect(buildEasynewsQuery({ q: "Fake Show", year: "2024", season: "2" })).toBe(
+    "Fake Show 2024 (S02)",
+  );
+});
+
+test("query keeps the previous plain-title and identifier-only composition", () => {
+  expect(buildEasynewsQuery({ q: "Placeholder Query" })).toBe("Placeholder Query");
+  expect(buildEasynewsQuery({ imdbid: "tt1234567", season: "2", ep: "2" })).toBe(
+    "tt1234567 (S02E02 | 2x02 | 02 | 2)",
+  );
 });
 
 test("response reader maps a valid row and drops rows missing required fields", () => {

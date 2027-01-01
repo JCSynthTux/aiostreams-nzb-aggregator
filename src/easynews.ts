@@ -601,7 +601,7 @@ export function buildEasynewsQuery(terms: EasynewsQueryTerms): string {
   const { season, episode } = parseEasynewsEpisodeFilter(terms);
   const forms = episodeQueryForms(season, episode);
   if (forms.length > 0) {
-    const expression = `(${forms.join(" OR ")})`;
+    const expression = `(${forms.join(" | ")})`;
     return parts.length > 0 ? `${parts.join(" ")} ${expression}` : expression;
   }
   return parts.join(" ");
