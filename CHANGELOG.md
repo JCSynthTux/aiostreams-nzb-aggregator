@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.12.1] - 2027-01-01
+
+### Fixed
+
+- **config:** reject unknown keys at startup with actionable errors ([aea9e2a](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/aea9e2a08e3ec1a3866ad3d18f139b58c03d1621))
+
 ## [0.12.0] - 2026-12-31
 
 ### Added
