@@ -9,6 +9,7 @@ import {
   type EasynewsFetch,
   type EasynewsNzbItem,
   type EasynewsSearchResponse,
+  easynewsItemTitle,
   encodeEasynewsReference,
   parseEasynewsEpisodeFilter,
   titleMatchesEpisode,
@@ -453,7 +454,8 @@ export function createEasynewsProvider(
         target: { kind: "reference", reference },
       });
     for (const row of response.rows) {
-      if (!titleMatchesEpisode(row.subject, episodeFilter)) {
+      const title = easynewsItemTitle(row);
+      if (!titleMatchesEpisode(title, episodeFilter)) {
         dropped += 1;
         continue;
       }
@@ -469,7 +471,7 @@ export function createEasynewsProvider(
       }
       const sizeText = row.sizeBytes !== undefined ? String(row.sizeBytes) : row.sizeDisplay;
       const parsed: ParsedItem = {
-        title: row.subject,
+        title,
         guid: row.hash,
         ...(row.pubDate !== undefined ? { pubDate: row.pubDate } : {}),
         ...(sizeText !== undefined ? { size: sizeText } : {}),

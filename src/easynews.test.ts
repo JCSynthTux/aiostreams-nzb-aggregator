@@ -7,7 +7,9 @@ import {
   EasynewsError,
   type EasynewsFetch,
   EasynewsResponseError,
+  easynewsItemTitle,
   parseEasynewsSearchResponse,
+  titleMatchesEpisode,
 } from "./easynews";
 import { createAggregatorMetrics, createRegistry } from "./metrics";
 
@@ -107,6 +109,7 @@ test("search request sends the confirmed query parameters and Basic auth to Easy
   expect(firstRow.subject).toContain("S01E02");
   expect(firstRow.sig).toHaveLength(122);
   expect(firstRow.filename).toHaveLength(140);
+  expect(firstRow.filenameSource).toBe("service");
   expect(firstRow.sizeBytes).toBeGreaterThan(0);
   expect(firstRow.pubDate).toBe(new Date((firstRow.timestamp ?? 0) * 1000).toISOString());
 });
@@ -144,6 +147,7 @@ test("response reader maps a valid row and drops rows missing required fields", 
     subject: fixtureRows(validDocument)[0].subject as string,
     extension: ".mkv",
     filename: fixtureRows(validDocument)[0].fn as string,
+    filenameSource: "service",
     sig: fixtureRows(validDocument)[0].sig as string,
   });
 
@@ -189,6 +193,85 @@ test("response reader maps a valid row and drops rows missing required fields", 
     // The failure is a dropped row, not a failed response.
     expect(name).toBeTruthy();
   }
+});
+
+test("parser records whether the filename came from the service or was derived from the subject", () => {
+  const serviceDocument = cloneSearchFixture();
+  const serviceRow = parseEasynewsSearchResponse(serviceDocument).rows[0];
+  expect(serviceRow.filenameSource).toBe("service");
+  expect(serviceRow.filename).toBe(fixtureRows(serviceDocument)[0].fn as string);
+
+  const equalDocument = cloneSearchFixture();
+  const equalRow = fixtureRows(equalDocument)[0];
+  equalRow.subject = "Fake.Show.Equal.Subject";
+  equalRow["6"] = "Fake.Show.Equal.Subject";
+  equalRow.fn = "Fake.Show.Equal.Subject";
+  equalRow["10"] = "Fake.Show.Equal.Subject";
+  const equalParsed = parseEasynewsSearchResponse(equalDocument).rows[0];
+  expect(equalParsed.filename).toBe("Fake.Show.Equal.Subject");
+  expect(equalParsed.filenameSource).toBe("service");
+
+  const derivedDocument = cloneSearchFixture();
+  const derivedRow = fixtureRows(derivedDocument)[0];
+  delete derivedRow.fn;
+  delete derivedRow["10"];
+  derivedRow.subject = "Fake.Show.Derived.Subject";
+  derivedRow["6"] = "Fake.Show.Derived.Subject";
+  const derivedParsed = parseEasynewsSearchResponse(derivedDocument).rows[0];
+  expect(derivedParsed.filename).toBe("Fake.Show.Derived.Subject");
+  expect(derivedParsed.filenameSource).toBe("derived");
+
+  const strippedDocument = cloneSearchFixture();
+  const strippedRow = fixtureRows(strippedDocument)[0];
+  delete strippedRow.fn;
+  delete strippedRow["10"];
+  strippedRow.subject = "Fake.Show.Derived.mkv";
+  strippedRow["6"] = "Fake.Show.Derived.mkv";
+  const strippedParsed = parseEasynewsSearchResponse(strippedDocument).rows[0];
+  expect(strippedParsed.filename).toBe("Fake.Show.Derived");
+  expect(strippedParsed.filenameSource).toBe("derived");
+});
+
+test("item title uses the service filename with its extension exactly once", () => {
+  const parsed = parseEasynewsSearchResponse(cloneSearchFixture()).rows[0];
+  expect(easynewsItemTitle(parsed)).toBe(`${parsed.filename}${parsed.extension}`);
+
+  const alreadySuffixed = {
+    ...parsed,
+    filename: "Fake.Show.S01E02.mkv",
+    extension: ".mkv",
+  };
+  expect(easynewsItemTitle(alreadySuffixed)).toBe("Fake.Show.S01E02.mkv");
+});
+
+test("item title falls back to the release subject when no filename was supplied", () => {
+  const document = cloneSearchFixture();
+  const row = fixtureRows(document)[0];
+  delete row.fn;
+  delete row["10"];
+  const parsed = parseEasynewsSearchResponse(document).rows[0];
+  expect(easynewsItemTitle(parsed)).toBe("Fake.Show.S01E02.1080p.WEB-DL-GRP");
+});
+
+test("episode matching reads a filename-based title with its extension", () => {
+  expect(
+    titleMatchesEpisode("Fake.Show.S02E02.1080p.WEB-DL-GRP.mkv", { season: 2, episode: 2 }),
+  ).toBe(true);
+  expect(
+    titleMatchesEpisode("Fake.Show.S02E03.1080p.WEB-DL-GRP.mkv", { season: 2, episode: 2 }),
+  ).toBe(false);
+});
+
+test("episode matching tolerates Usenet post framing in a fallback subject", () => {
+  expect(
+    titleMatchesEpisode("Fake.Show.S02E02.1080p.WEB-DL-GRP (1/1776)", { season: 2, episode: 2 }),
+  ).toBe(true);
+  expect(
+    titleMatchesEpisode("Fake.Show.S02E03.1080p.WEB-DL-GRP (1/1776)", { season: 2, episode: 2 }),
+  ).toBe(false);
+  expect(
+    titleMatchesEpisode("Fake.Show.-.02.1080p.WEB-DL-GRP (1/1776)", { season: 1, episode: 2 }),
+  ).toBe(true);
 });
 
 test("one valid row and one unusable row still produce a successful parsed response", () => {

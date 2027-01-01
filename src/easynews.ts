@@ -22,11 +22,15 @@ export interface EasynewsEpisodeFilter {
   episode?: number;
 }
 
+export type EasynewsFilenameSource = "service" | "derived";
+
 export interface EasynewsSearchRow {
   hash: string;
   subject: string;
   extension: string;
   filename: string;
+  /** Whether `filename` was supplied by the service or derived from `subject`. */
+  filenameSource: EasynewsFilenameSource;
   sig: string;
   sizeBytes?: number;
   sizeDisplay?: string;
@@ -323,6 +327,8 @@ function parseRow(value: unknown, positions: Map<string, string>): EasynewsSearc
 
   const resolvedFilename = readField(value, positions, "filename", ["fn", "filename"], acceptText);
   const filename = deriveFilename(subject, extension, resolvedFilename);
+  const filenameSource: EasynewsFilenameSource =
+    resolvedFilename !== undefined ? "service" : "derived";
 
   const namedSize = parseNonNegativeNumber(value.size) ?? parseNonNegativeNumber(value.rawSize);
   const displayRaw = scalarString(value[resolvePosition(positions, "size")]);
@@ -351,6 +357,7 @@ function parseRow(value: unknown, positions: Map<string, string>): EasynewsSearc
     subject,
     extension,
     filename,
+    filenameSource,
     sig,
     ...(sizeBytes !== undefined ? { sizeBytes } : {}),
     ...(sizeDisplay !== undefined ? { sizeDisplay } : {}),
@@ -640,6 +647,21 @@ function absoluteEpisodeNumbers(title: string): number[] {
     numbers.push(Number(match[1]));
   }
   return numbers;
+}
+
+/**
+ * The title for a parsed row: the posting's own filename with its extension,
+ * the release's actual file name, or the release subject when the row carried
+ * no filename of its own.
+ */
+export function easynewsItemTitle(row: EasynewsSearchRow): string {
+  if (row.filenameSource === "derived") {
+    return row.subject;
+  }
+  if (row.filename.toLowerCase().endsWith(row.extension.toLowerCase())) {
+    return row.filename;
+  }
+  return `${row.filename}${row.extension}`;
 }
 
 export function titleMatchesEpisode(title: string, filter: EasynewsEpisodeFilter): boolean {

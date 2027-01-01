@@ -86,6 +86,13 @@ function fixtureRows(): Array<Record<string, unknown>> {
   }));
 }
 
+function withoutServiceFilename(row: Record<string, unknown>): Record<string, unknown> {
+  const copy = { ...row };
+  delete copy.fn;
+  delete copy["10"];
+  return copy;
+}
+
 function makeIndexer(overrides: Partial<ResolvedIndexer> = {}): ResolvedIndexer {
   return {
     name: "beta",
@@ -474,6 +481,8 @@ test("rows map onto the normalized item type and feed deduplication", async () =
     "0": "fakehash0001",
     subject: "Shared.Release.Title.2024.1080p.WEB-DL-GRP",
     "6": "Shared.Release.Title.2024.1080p.WEB-DL-GRP",
+    fn: "Shared.Release.Title.2024.1080p.WEB-DL-GRP",
+    "10": "Shared.Release.Title.2024.1080p.WEB-DL-GRP",
   };
   const rows = [mappedRow];
   const { fetch } = makeFetch(() => simpleResponse(rows));
@@ -483,7 +492,7 @@ test("rows map onto the normalized item type and feed deduplication", async () =
   const result = await provider.search(makeRequest(), makeContext());
   expect(result.items).toHaveLength(1);
   const item = result.items[0];
-  expect(item.title).toBe("Shared.Release.Title.2024.1080p.WEB-DL-GRP");
+  expect(item.title).toBe("Shared.Release.Title.2024.1080p.WEB-DL-GRP.mkv");
   expect(item.guid).toBe("fakehash0001");
   expect(item.upstreamGuid).toBe("fakehash0001");
   expect(item.pubDate).toBe(new Date((mappedRow.timestamp as number) * 1000).toISOString());
@@ -526,7 +535,7 @@ test("rows map onto the normalized item type and feed deduplication", async () =
   expect(JSON.stringify(payload)).not.toContain(EASYNEWS_PASSWORD);
 
   const newznabItem: MappedItem = {
-    title: "Shared.Release.Title.2024.1080p.WEB-DL-GRP",
+    title: "Shared.Release.Title.2024.1080p.WEB-DL-GRP.mkv",
     guid: "newznab-guid",
     enclosureUrl: "https://agg.example.com/api?t=get&guid=x",
     enclosureType: "application/x-nzb",
@@ -539,6 +548,157 @@ test("rows map onto the normalized item type and feed deduplication", async () =
   };
   const deduped = deduplicateItems([newznabItem, item], { dedupAcrossIndexers: true });
   expect(deduped).toHaveLength(1);
+});
+
+test("item title uses the posting filename and extension, falling back to the release subject", async () => {
+  const opaqueSubject = "a".repeat(32);
+  const opaqueFallbackSubject = "b".repeat(32);
+  const base = fixtureRows()[0];
+  const rows = [
+    {
+      ...base,
+      hash: "fakehash0101",
+      "0": "fakehash0101",
+      subject: opaqueSubject,
+      "6": opaqueSubject,
+      fn: "Fake.Movie.2024.1080p.WEB-DL-GRP",
+      "10": "Fake.Movie.2024.1080p.WEB-DL-GRP",
+      extension: ".mkv",
+      "2": ".mkv",
+    },
+    withoutServiceFilename({
+      ...base,
+      hash: "fakehash0102",
+      "0": "fakehash0102",
+      subject: "Fake.Show.NoFilename.2024.1080p.WEB-DL-GRP",
+      "6": "Fake.Show.NoFilename.2024.1080p.WEB-DL-GRP",
+    }),
+    withoutServiceFilename({
+      ...base,
+      hash: "fakehash0103",
+      "0": "fakehash0103",
+      subject: opaqueFallbackSubject,
+      "6": opaqueFallbackSubject,
+    }),
+    {
+      ...base,
+      hash: "fakehash0104",
+      "0": "fakehash0104",
+      subject: opaqueSubject,
+      "6": opaqueSubject,
+      fn: "Fake.Movie.2024.1080p.mkv",
+      "10": "Fake.Movie.2024.1080p.mkv",
+      extension: ".mkv",
+      "2": ".mkv",
+    },
+  ];
+  const { fetch } = makeFetch(() => simpleResponse(rows, rows.length));
+  const { provider } = createHarness({ fetch });
+
+  const result = await provider.search(
+    makeRequest({ limit: 10, upstreamLimit: 10 }),
+    makeContext(),
+  );
+
+  expect(result.items.map((item) => item.title)).toEqual([
+    "Fake.Movie.2024.1080p.WEB-DL-GRP.mkv",
+    "Fake.Show.NoFilename.2024.1080p.WEB-DL-GRP",
+    opaqueFallbackSubject,
+    "Fake.Movie.2024.1080p.mkv",
+  ]);
+  const titled = result.items[0];
+  expect(titled.title).not.toContain(opaqueSubject);
+  expect(titled.guid).toBe("fakehash0101");
+  expect(titled.upstreamGuid).toBe("fakehash0101");
+  expect(titled.pubDate).toBe(new Date((base.timestamp as number) * 1000).toISOString());
+  expect(titled.sizeBytes).toBeGreaterThan(0);
+  expect(titled.enclosureType).toBe("application/x-nzb");
+  expect(titled.attrs).toEqual([{ name: "sourceIndexerName", value: "beta" }]);
+});
+
+test("item title exposes language markers carried in the posting filename", async () => {
+  const opaqueSubject = "c".repeat(32);
+  const row = {
+    ...fixtureRows()[0],
+    hash: "fakehash0110",
+    "0": "fakehash0110",
+    subject: opaqueSubject,
+    "6": opaqueSubject,
+    fn: "Fake.Show.S01E02.German.DL.1080p.WEB-DL-GRP",
+    "10": "Fake.Show.S01E02.German.DL.1080p.WEB-DL-GRP",
+  };
+  const { fetch } = makeFetch(() => simpleResponse([row], 1));
+  const { provider } = createHarness({
+    fetch,
+    aggregator: { languageInference: { enabled: true, minConfidence: "high" } },
+  });
+
+  const result = await provider.search(
+    makeRequest({ searchType: "tvsearch", terms: { q: "Fake Show" }, kind: "tv" }),
+    makeContext(),
+  );
+
+  expect(result.items).toHaveLength(1);
+  const item = result.items[0];
+  expect(item.title).toBe("Fake.Show.S01E02.German.DL.1080p.WEB-DL-GRP.mkv");
+  expect(item.title).toContain("German");
+  expect(item.title).toContain("DL");
+  expect(item.attrs).toContainEqual({ name: "language", value: "German,English" });
+});
+
+test("episode matching reads the posting filename when the subject is opaque", async () => {
+  const opaqueSubject = "d".repeat(32);
+  const otherOpaqueSubject = "e".repeat(32);
+  const base = fixtureRows()[0];
+  const rows = [
+    {
+      ...base,
+      hash: "fakehash0201",
+      "0": "fakehash0201",
+      subject: opaqueSubject,
+      "6": opaqueSubject,
+      fn: "Fake.Show.S02E02.1080p.WEB-DL-GRP",
+      "10": "Fake.Show.S02E02.1080p.WEB-DL-GRP",
+      extension: ".mkv",
+      "2": ".mkv",
+    },
+    {
+      ...base,
+      hash: "fakehash0202",
+      "0": "fakehash0202",
+      subject: otherOpaqueSubject,
+      "6": otherOpaqueSubject,
+      fn: "Fake.Show.S02E03.1080p.WEB-DL-GRP",
+      "10": "Fake.Show.S02E03.1080p.WEB-DL-GRP",
+      extension: ".mkv",
+      "2": ".mkv",
+    },
+    withoutServiceFilename({
+      ...base,
+      hash: "fakehash0203",
+      "0": "fakehash0203",
+      subject: "Fake.Show.S02E02.NoFilename.1080p.WEB-DL-GRP (1/1776)",
+      "6": "Fake.Show.S02E02.NoFilename.1080p.WEB-DL-GRP (1/1776)",
+    }),
+  ];
+  const { fetch } = makeFetch(() => simpleResponse(rows, rows.length));
+  const { provider, registry } = createHarness({ fetch });
+
+  const result = await provider.search(
+    makeRequest({
+      searchType: "tvsearch",
+      terms: { q: "Fake Show", season: "2", ep: "2" },
+      kind: "tv",
+    }),
+    makeContext(),
+  );
+
+  expect(result.items.map((item) => item.title)).toEqual([
+    "Fake.Show.S02E02.1080p.WEB-DL-GRP.mkv",
+    "Fake.Show.S02E02.NoFilename.1080p.WEB-DL-GRP (1/1776)",
+  ]);
+  expect(result.items.some((item) => item.title.includes("S02E03"))).toBe(false);
+  expect(registry.get("aggregator_easynews_rows_dropped_total", ["beta"])).toBe(1);
 });
 
 test("unusable EasyNews rows increment the dropped-row metric and logs", async () => {
@@ -585,6 +745,8 @@ test("season and episode query forms and row matching", async () => {
     "0": "fakehash0020",
     subject: "Fake.Show.-.02.1080p.WEB-DL-GRP",
     "6": "Fake.Show.-.02.1080p.WEB-DL-GRP",
+    fn: "Fake.Show.-.02.1080p.WEB-DL-GRP",
+    "10": "Fake.Show.-.02.1080p.WEB-DL-GRP",
   };
   const rows = [...fixtureRows(), absoluteRow];
   const { fetch, requests } = makeFetch(() => simpleResponse(rows, rows.length));
@@ -606,9 +768,9 @@ test("season and episode query forms and row matching", async () => {
   expect(gps).toContain("02");
   expect(gps).toContain("Fake Show");
   expect(result.items.map((item) => item.title)).toEqual([
-    "Fake.Show.S01E02.1080p.WEB-DL-GRP",
-    "Fake.Show.1x02.720p.HDTV-GRP",
-    "Fake.Show.-.02.1080p.WEB-DL-GRP",
+    "Fake.Show.S01E02.1080p.WEB-DL-GRP.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegmen.mkv",
+    "Fake.Show.1x02.720p.HDTV-GRP.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.FakeSegment.Fak.mkv",
+    "Fake.Show.-.02.1080p.WEB-DL-GRP.mkv",
   ]);
   expect(result.items.some((item) => item.title.includes("S01E03"))).toBe(false);
   expect(registry.get("aggregator_easynews_rows_dropped_total", ["beta"])).toBe(1);
