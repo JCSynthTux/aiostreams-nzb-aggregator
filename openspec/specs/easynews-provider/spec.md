@@ -85,7 +85,7 @@ The aggregator SHALL retrieve up to the smaller of the configured `maxPages` and
 - **AND** the outcome reports the request as partial
 
 ### Requirement: EasyNews season and episode matching
-For a television search the aggregator SHALL construct EasyNews queries that account for the requested season and episode, including the `SxxEyy` form, the compact `1x02` form, and absolute episode numbering, and SHALL accept a returned row only when the row's item title — the row's filename with its extension, or its release subject when the row has no filename — matches the requested season and episode.
+For a television search the aggregator SHALL construct EasyNews queries for the requested season and episode — the `SxxEyy` form, compact `1x02` form, and absolute episode numbering — and SHALL accept a returned row only when its item title — filename with extension, or the release subject when none — matches the requested season and episode. The episode forms MUST be joined by an alternation operator the EasyNews search interprets; otherwise results collapse and yield no episode-matching rows.
 
 #### Scenario: Season and episode are part of the query
 - **GIVEN** a client searches for a series with a season and an episode
@@ -111,6 +111,17 @@ For a television search the aggregator SHALL construct EasyNews queries that acc
 - **GIVEN** a client searches for season two episode two and an EasyNews row's filename contains `S02E03`
 - **WHEN** the aggregator maps the response
 - **THEN** that row does not become a search result item
+
+#### Scenario: Episode-scoped search returns episode-matching rows
+- **GIVEN** a client searches for a series with a season and an episode
+- **WHEN** the aggregator queries the EasyNews service
+- **THEN** the response contains rows matching the requested season and episode
+- **AND** the response is not collapsed to a single unrelated row
+
+#### Scenario: Episode forms are joined with an alternation the service interprets
+- **GIVEN** a client searches for a series with a season and an episode
+- **WHEN** the aggregator builds the EasyNews query
+- **THEN** the enumerated episode forms are joined by the service's alternation operator rather than by the word `OR`
 
 ### Requirement: EasyNews NZB retrieval
 When a client requests a grab link for an EasyNews item, the aggregator SHALL obtain the NZB from the EasyNews service using the download reference captured for that item and SHALL stream the NZB bytes to the client. The NZB MUST contain standard message-id segments so the client can retrieve postings over its own Usenet connection. The client MUST NOT need EasyNews credentials.
