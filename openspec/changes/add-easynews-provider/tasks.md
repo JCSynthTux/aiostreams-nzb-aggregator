@@ -2,9 +2,9 @@
 
 ## 1. EasyNews bridge recipe (no behaviour change)
 
-- [ ] 1.1 Add a documented EasyNews bridge recipe to `docs/configuration.md` covering the published container image, the single-worker gunicorn override that keeps the bridge inside EasyNews' per-account concurrency allowance, the bridge's required environment variables, the aggregator `indexers` entry, and the matching `secrets` entry. The recipe must state that the bridge emits no Newznab error document so quota enforcement is local only, that it ignores `cat` for filtering, and plainly that using EasyNews likely falls outside the Easynews agreement so the operator accepts the account-ban risk with their own credentials. Verification: the documented config blocks are checked against the indexer schema in `src/config.ts` and the secrets schema.
-- [ ] 1.2 Add a commented-out EasyNews bridge example to `config.example.yaml` alongside the existing indexer example. Verification: `bun test src/config.example.test.ts` passes.
-- [ ] 1.3 Add a troubleshooting entry to `docs/troubleshooting.md` for a bridge that returns a valid but empty result set, naming the bridge's defect where array-form response data drops every item. Verification: the entry names the symptom, the cause, and the mitigation.
+- [x] 1.1 Add a documented EasyNews bridge recipe to `docs/configuration.md` covering the published container image, the single-worker gunicorn override that keeps the bridge inside EasyNews' per-account concurrency allowance, the bridge's required environment variables, the aggregator `indexers` entry, and the matching `secrets` entry. The recipe must state that the bridge emits no Newznab error document so quota enforcement is local only, that it ignores `cat` for filtering, and plainly that using EasyNews likely falls outside the Easynews agreement so the operator accepts the account-ban risk with their own credentials. Verification: the documented config blocks are checked against the indexer schema in `src/config.ts` and the secrets schema.
+- [x] 1.2 Add a commented-out EasyNews bridge example to `config.example.yaml` alongside the existing indexer example. Verification: `bun test src/config.example.test.ts` passes.
+- [x] 1.3 Add a troubleshooting entry to `docs/troubleshooting.md` for a bridge that returns a valid but empty result set, naming the bridge's defect where array-form response data drops every item. Verification: the entry names the symptom, the cause, and the mitigation.
 
 ## 2. Provider contract and dispatch
 

@@ -233,3 +233,13 @@ indexers:
   #   url: https://nzb.example.org
   #   enabled: false
   #   catMode: strip
+
+  # Example 4: community EasyNews bridge (Newznab-compatible, optional).
+  # Needs no code change; its `apiKey` must match the bridge's API key.
+  # - name: easynews
+  #   url: http://easynews-bridge:8081
+  #   apiPath: /api
+  #   enabled: true
+  #   timeoutMs: 25000
+  #   catMode: strip
+  #   maxUpstreamLimit: 100

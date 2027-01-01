@@ -312,6 +312,93 @@ By default, an upstream enclosure URL is accepted only if its origin (scheme, ho
 
 Fix: add the exact hostname to that indexer's `grabHosts` list. Entries are bare hostnames (no scheme, port, or path), matched case-insensitively against the enclosure hostname; they are trusted for enclosure URLs, grab token targets, and grab/search redirect targets. Hosts in `grabHosts` receive the indexer's API key when fetched. Host-rejected drops do **not** increment `aggregator_indexer_errors_total`; other mapping rejections (missing/malformed enclosure, non-HTTP scheme, oversized signed URL) do (`reason="invalid_response"`) and log `dropped` with `reason: "invalid_response"`.
 
+## EasyNews via a Newznab bridge
+
+Optional, transitional route for querying EasyNews. A third-party container exposes EasyNews as a Newznab-compatible indexer, so the aggregator can treat it as an ordinary upstream Newznab indexer; no aggregator code change or new configuration key is involved. A native EasyNews provider is being built in this repository to replace this route.
+
+The bridge is a community project with no declared license, and it is the weakest of the available EasyNews integrations: it returns one page of at most 250 candidates, has no multi-page retrieval and no deduplication, matches titles strictly, and applies hard-coded size and extension filters. Treat it as a trial path.
+
+### Running the bridge
+
+Published image `ghcr.io/sanket9225/easynews_as_indexer` (tags `1.0.2`, `1.0`, `1`, `latest`; base image `python:3.11-slim`). The container listens on port `8081`.
+
+| Environment variable | Required | Meaning                                                                                                                                                                                                         |
+| -------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EASYNEWS_USER`      | yes      | EasyNews account username.                                                                                                                                                                                      |
+| `EASYNEWS_PASS`      | yes      | EasyNews account password.                                                                                                                                                                                      |
+| `NEWZNAB_APIKEY`     | yes      | API key the bridge requires on its `/api`; the upstream project defines a default, so set an explicit long random value instead of relying on it, and mirror the same value in the aggregator's `secrets.yaml`. |
+| `PORT`               | no       | Listener port inside the container; defaults to `8081`.                                                                                                                                                         |
+
+#### Worker count
+
+The image's default command starts gunicorn with four workers, each holding its own EasyNews session. EasyNews allows only about two concurrent searches per account, so four workers exhaust the account allowance and can get the account throttled or restricted. Override the command to run a single worker (use one worker with `--threads 2` when exactly two concurrent searches are wanted):
+
+```sh
+docker run -d \
+  --name easynews-bridge \
+  -p 8081:8081 \
+  -e EASYNEWS_USER="replace-with-easynews-username" \
+  -e EASYNEWS_PASS="replace-with-easynews-password" \
+  -e NEWZNAB_APIKEY="replace-with-long-random-api-key" \
+  -e PORT=8081 \
+  ghcr.io/sanket9225/easynews_as_indexer:1.0.2 \
+  gunicorn --bind 0.0.0.0:8081 --workers 1 --threads 1 app:app
+```
+
+### Operational notes
+
+- The bridge has no health endpoint. Check it with a capabilities request to its `/api` path and key, which returns static XML without contacting EasyNews:
+
+  ```sh
+  curl -fsS "http://localhost:8081/api?t=caps&apikey=replace-with-long-random-api-key"
+  ```
+
+- It writes no files and needs no volume.
+- Credentials are validated lazily on the first request, not at startup, so a successfully started container does not mean the credentials work.
+- It re-authenticates periodically.
+- Its only outbound traffic is HTTPS to `members.easynews.com`.
+
+### Registering the bridge with the aggregator
+
+Add the bridge as an ordinary indexer. The exact entries are:
+
+```yaml
+# config.yaml
+indexers:
+  - name: easynews-bridge
+    url: http://easynews-bridge:8081
+    apiPath: /api
+    enabled: true
+    timeoutMs: 30000
+    priority: 40
+    catMode: strip
+    maxUpstreamLimit: 100
+```
+
+```yaml
+# secrets.yaml
+indexers:
+  - name: easynews-bridge
+    apiKey: "replace-with-long-random-api-key"
+```
+
+- `url` is the bridge's origin as reachable from the aggregator: its container/network name when both share a Docker/Kubernetes network (`http://easynews-bridge:8081`), or the host's address otherwise. Do not include `/api` in `url`; `apiPath: /api` supplies the path.
+- `apiKey` in `secrets.yaml` must equal the bridge's `NEWZNAB_APIKEY`. The secrets entry joins to the config entry by exact `name`.
+- `catMode: strip` — the bridge ignores `cat` when filtering, so the category parameter is omitted from upstream queries rather than sent (see [Category handling](#category-handling)).
+- `timeoutMs` — the bridge's own upstream timeout is longer than the aggregator's `searchTimeoutMs` default of `10000`, so give it an explicit value (the example uses `30000`).
+- `maxUpstreamLimit: 100` — the bridge advertises a maximum of `100` per request.
+- No `grabHosts` entry is needed: the bridge's download link points at its own origin, which the aggregator already trusts (see [`grabHosts`](#grabhosts)).
+
+### Known limitations of this route
+
+- The bridge emits no Newznab `<error>` document, so the aggregator can never detect an upstream quota exhaustion in-band. Enforce quotas locally with `indexers[].quotas` (see [Indexer quotas](#indexer-quotas)), or leave the route unlimited.
+- The bridge does not filter by category, so a television result can appear in a movie search.
+- The bridge can return a valid but empty result set when the upstream service answers with array-shaped data, because it then computes no size for any row and discards every row. See [`troubleshooting.md`](troubleshooting.md#easynews-bridge-returns-an-empty-result-set).
+
+### Terms of service
+
+EasyNews's own agreement permits use by newsreaders and on the website. Running an aggregator against it likely falls outside that agreement. The operator supplies their own credentials and accepts the resulting account-restriction risk.
+
 ## Fail-fast startup validation
 
 The process logs `startup failed` and exits with code 1 **before binding any port** when any of the following occur:
