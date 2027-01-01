@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.14.2] - 2027-01-01
+
+### Fixed
+
+- **easynews:** use the pipe operator for episode query alternation ([f3770fe](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/f3770fe7296ef1c109786efed3d9b1d9e59bb688))
+
 ## [0.14.1] - 2027-01-01
 
 ### Fixed
