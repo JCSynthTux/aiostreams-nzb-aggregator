@@ -50,7 +50,7 @@ The aggregator SHALL accept `GET /api` requests with `t=movie`, `t=tvsearch`, an
 - **AND** the body is Newznab XML with error code 200
 
 ### Requirement: Search parameter forwarding
-On searches the aggregator SHALL forward only supported non-empty parameters: `t`, `q`, `imdbid`, `tmdbid`, `tvdbid`, `season`, `ep`, `year`, `cat`, `limit`, `offset`, and `extended`. The client search type `t` (`movie`, `tvsearch`, or `search`) MUST be forwarded. Empty values MUST NOT be forwarded. Category defaults follow `aggregator-search-fanout`; the client `apikey` and unsupported parameters MUST NOT be forwarded.
+On searches the aggregator SHALL forward only supported non-empty parameters: `t`, `q`, `imdbid`, `tmdbid`, `tvdbid`, `season`, `ep`, `year`, `cat`, `limit`, `offset`, and `extended`. The client search type `t` (`movie`, `tvsearch`, or `search`) MUST be forwarded. Empty values MUST NOT be forwarded. Category defaults follow `aggregator-search-fanout`; the client `apikey` and unsupported parameters MUST NOT be forwarded. A Newznab-style provider is bound by this requirement.
 
 #### Scenario: tvsearch forwarded
 - **GIVEN** an enabled indexer named `alpha`
@@ -85,7 +85,7 @@ On searches the aggregator SHALL forward only supported non-empty parameters: `t
 - **AND** the upstream request does not contain `client-key` or `foo=bar`
 
 ### Requirement: Extended attribute always forwarded
-For every search request, the aggregator SHALL send `extended=1` to each upstream indexer regardless of whether the client supplied `extended`, supplied `extended=0`, or omitted it.
+For every search request, the aggregator SHALL send `extended=1` to each upstream indexer that uses Newznab query parameters regardless of whether the client supplied `extended`, supplied `extended=0`, or omitted it.
 
 #### Scenario: Extended defaults to one
 - **GIVEN** a search request without an `extended` parameter
@@ -98,7 +98,7 @@ For every search request, the aggregator SHALL send `extended=1` to each upstrea
 - **THEN** the upstream request includes `extended=1` and does not include `extended=0`
 
 ### Requirement: Capabilities document
-`GET /api?t=caps` SHALL return Newznab capabilities XML locally without querying upstream indexers. It MUST advertise `server.name`, limits `max = min(aggregator.maxResults, Σ enabled maxUpstreamLimit × maxUpstreamPages)` with default 100, available `movie`/`tvsearch`/`search` modes with supported parameters, and the standard 22-id Newznab movie and TV category tree (see scenarios).
+`GET /api?t=caps` SHALL return Newznab capabilities XML locally without querying upstream indexers. It MUST advertise `server.name`, limits `max = min(aggregator.maxResults, Σ enabled maxUpstreamLimit × maxUpstreamPages)` with default 100, available `movie`/`tvsearch`/`search` modes with supported parameters, and the standard 22-id Newznab movie and TV category tree (see scenarios). A provider that manages its own paging contributes its own achievable depth in place of that product.
 
 #### Scenario: Caps document describes the aggregator
 - **GIVEN** `server.name` is `My Aggregator` and the achievable paging depth is 500
@@ -276,7 +276,7 @@ Each search result enclosure URL MUST point to the aggregator's own `/api?t=get`
 - **AND** the enclosure type contains `nzb`
 
 ### Requirement: Upstream enclosure origin and length validation
-During mapping, an enclosure URL MUST be an absolute `http`/`https` URL on the `indexer.url` origin or an exact `grabHosts` hostname, and the signed aggregator URL MUST be at most 2048 characters. Untrusted-host drops MUST be logged once per indexer without incrementing `aggregator_indexer_errors_total`; other rejections MUST increment `invalid_response`.
+During mapping, an enclosure URL MUST be an absolute `http`/`https` URL on the `indexer.url` origin or an exact `grabHosts` hostname, and the signed aggregator URL MUST be at most 2048 characters. Untrusted-host drops MUST be logged once per indexer without incrementing `aggregator_indexer_errors_total`; other rejections MUST increment `invalid_response`. This applies to a provider that supplies an upstream enclosure URL.
 
 #### Scenario: Upstream enclosure on foreign origin dropped
 - **GIVEN** indexer `alpha` is configured with URL `https://alpha.example` and no `grabHosts` and returns an item whose enclosure URL is on `https://evil.example`
@@ -332,3 +332,17 @@ All error responses on `/api` SHALL be Newznab XML with an XML declaration and a
 - **THEN** the response body starts with an XML declaration and contains `<error code="200"`
 - **AND** the response content type indicates XML
 - **AND** the body is not HTML or JSON
+
+### Requirement: Provider-scoped search parameter forwarding
+A provider that does not use Newznab query parameters MUST receive the search kind and the applicable search terms in the provider's own parameter set instead of Newznab query parameters, and MUST NOT receive the Newznab-only parameters. Such a provider MUST NOT receive the client `apikey`.
+
+#### Scenario: Non-Newznab provider receives its own parameters
+- **GIVEN** an indexer whose provider does not use Newznab query parameters
+- **WHEN** a client sends a search
+- **THEN** the upstream request carries the search kind and the applicable search terms in the provider's own parameter set
+- **AND** the upstream request carries no Newznab-only parameter
+
+#### Scenario: Non-Newznab provider does not receive the client key
+- **GIVEN** an indexer whose provider does not use Newznab query parameters
+- **WHEN** a client sends a search
+- **THEN** the upstream request does not carry the client `apikey`

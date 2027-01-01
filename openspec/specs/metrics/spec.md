@@ -190,3 +190,17 @@ All aggregator histograms (`aggregator_indexer_request_duration_seconds`, `aggre
 - **WHEN** `GET /metrics` is rendered before any traffic and after observing a grab duration of 0.9 seconds
 - **THEN** `aggregator_grab_duration_seconds_bucket{indexer="alpha",le="0.75"} 0`, `le="1.5"} 0`, `le="7.5"} 0`, and the other default boundaries plus `+Inf` are present at 0 before traffic
 - **AND** after the observation `aggregator_grab_duration_seconds_bucket{indexer="alpha",le="0.75"}` remains 0 while `le="1"` is 1 and `aggregator_grab_duration_seconds_count{indexer="alpha"}` is 1
+
+### Requirement: Provider-scoped metric families
+Metrics introduced for a provider MUST use only the documented label names and values, and MUST be pre-registered at startup for every configured indexer. A provider's own state, such as a source that has stopped being queried after repeated failures, MUST be exposed with the `indexer` label alone and MUST NOT introduce a new label name.
+
+#### Scenario: Provider state metric uses only the indexer label
+- **GIVEN** an indexer whose provider has stopped being queried after repeated failures
+- **WHEN** a client scrapes `/metrics`
+- **THEN** that provider's state metric is exposed with the `indexer` label
+- **AND** the metric carries no other label
+
+#### Scenario: Provider metrics are pre-registered
+- **GIVEN** a fresh process with a configured provider indexer
+- **WHEN** a client scrapes `/metrics` before any request
+- **THEN** the provider's metric families exist at 0 for that indexer

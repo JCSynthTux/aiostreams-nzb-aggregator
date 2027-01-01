@@ -7,7 +7,7 @@ Defines how a single aggregator search is fanned out to multiple upstream Newzna
 ## Requirements
 
 ### Requirement: Parallel fan-out to enabled indexers
-For every accepted search, the aggregator SHALL query all enabled indexers concurrently and SHALL NOT query disabled indexers. Each upstream request MUST use the indexer's configured base URL and `apiPath` (default `/api`) with the caller's search parameters mapped for that indexer.
+For every accepted search, the aggregator SHALL query all enabled indexers concurrently and SHALL NOT query disabled indexers. Each indexer SHALL be queried through the provider it selects. A `newznab` provider MUST use the indexer's configured base URL and `apiPath` (default `/api`) with the caller's search parameters mapped for that indexer; another provider MAY define its own request construction and parsing.
 
 #### Scenario: All enabled indexers queried in parallel
 - **GIVEN** three enabled indexers `alpha`, `beta`, and `gamma` each taking 100 ms to respond
@@ -27,8 +27,14 @@ For every accepted search, the aggregator SHALL query all enabled indexers concu
 - **THEN** the upstream request path is `/custom/api`
 - **AND** the query parameters are appended to that path
 
+#### Scenario: Provider selects the upstream interaction
+- **GIVEN** indexer `alpha` uses the `newznab` provider and indexer `beta` uses the `easynews` provider
+- **WHEN** a client performs a search
+- **THEN** `alpha` is queried at its configured base URL plus `apiPath` and `beta` is queried through the EasyNews provider
+- **AND** both contribute to one merged result set
+
 ### Requirement: Widened upstream result window
-Each upstream indexer SHALL first be queried with `offset=0` and `limit = min(offset + limit, aggregator.maxResults, indexer.maxUpstreamLimit)` using the effective client offset/limit, with `maxUpstreamLimit` defaulting to `aggregator.maxResults`. Extra pages follow "Upstream paging depth and budget". When offset is at or beyond `maxResults`, no indexer is queried and an empty result is returned.
+A `newznab` provider SHALL be queried with `offset=0` and `limit = min(offset + limit, aggregator.maxResults, indexer.maxUpstreamLimit)` using the effective client offset/limit, with `maxUpstreamLimit` defaulting to `aggregator.maxResults`. Extra pages follow "Upstream paging depth and budget". When offset is at or beyond `maxResults`, no indexer is queried and an empty result is returned.
 
 #### Scenario: Upstream limit widened for offset
 - **GIVEN** `aggregator.maxResults` is 1000 and the indexer's `maxUpstreamLimit` is 1000
@@ -108,7 +114,7 @@ A timeout, network error, non-2xx response, malformed XML, or upstream Newznab `
 - **AND** for codes 100, 101, 102, 403, 429, 500, or 501 the warning message is `upstream rejected request`
 
 ### Requirement: Per-indexer category remap and strip
-An indexer with `catMode: strip` MUST NOT receive a `cat` parameter. Otherwise, when an indexer has `catMap`, each comma-separated code in the effective `cat` MUST be replaced by its mapped upstream code when a mapping exists and left unchanged when no mapping exists. `catMode: strip` takes precedence over `cat` and `catMap`; without `catMap` the effective `cat` passes through unchanged. The `catMap` remap behaviour is retained.
+An indexer with `catMode: strip` MUST NOT receive a `cat` parameter. Otherwise, when an indexer has `catMap`, each comma-separated code in the effective `cat` MUST be replaced by its mapped upstream code when a mapping exists and left unchanged when none exists. `catMode: strip` takes precedence over `cat` and `catMap`; without `catMap` the effective `cat` passes through unchanged. The `catMap` remap behaviour is retained. A provider without category support MUST NOT receive a `cat` parameter.
 
 #### Scenario: Category code remapped
 - **GIVEN** indexer `alpha` has `catMap` mapping `2000` to `2040` and indexer `beta` has no mapping
@@ -121,8 +127,13 @@ An indexer with `catMode: strip` MUST NOT receive a `cat` parameter. Otherwise, 
 - **WHEN** a client searches with `cat=2000`
 - **THEN** the upstream request to `alpha` does not contain a `cat` parameter
 
+#### Scenario: Provider without category support receives no cat
+- **GIVEN** an indexer whose provider does not support categories
+- **WHEN** a client performs a search with `cat=2000`
+- **THEN** the upstream request for that indexer contains no `cat` parameter
+
 ### Requirement: Default category when client omits cat
-When the client omits `cat`, the effective `cat` for an indexer without `catMode: strip` MUST be the default movie/TV category list advertised by `t=caps`, not omitted passthrough.
+When the client omits `cat`, the effective `cat` for a `newznab` indexer without `catMode: strip` MUST be the default movie/TV category list advertised by `t=caps`, not omitted passthrough. A provider that does not support categories MUST NOT receive a `cat` parameter.
 
 #### Scenario: Default movie and TV categories sent when client omits cat
 - **GIVEN** indexer `alpha` does not have `catMode: strip`
@@ -251,7 +262,7 @@ Items whose enclosure URL resolves to a host other than the indexer origin or a 
 - **AND** no `invalid_response` error metric is incremented for `alpha`
 
 ### Requirement: Upstream paging depth and budget
-The aggregator SHALL fetch up to `aggregator.maxUpstreamPages` pages per enabled indexer per search, sequentially per indexer and in parallel across indexers, bounded by shared `aggregator.pagingBudgetMs` and per-indexer timeout. A next page requires a full previous page, upstream total (if reported) > `offset + limit`, merged unique count below the client window, and pages remaining. Outcomes expose `fetchedPages`, `upstreamTotal`, `partial`; each page counts as a request.
+A `newznab` provider SHALL fetch up to `aggregator.maxUpstreamPages` pages per enabled indexer per search, sequentially per indexer and in parallel across indexers, bounded by shared `aggregator.pagingBudgetMs` and per-indexer timeout. A next page requires a full previous page, upstream total (if reported) > `offset + limit`, merged unique count below the client window, and pages remaining. Outcomes expose `fetchedPages`, `upstreamTotal`, `partial`; each page counts as a request.
 
 #### Scenario: Full first page with remaining total fetches page 2
 - **GIVEN** indexer `alpha` has `maxUpstreamLimit: 100`, page 1 returns 100 items with upstream total 200, and the client requests `limit=1000`
@@ -302,3 +313,29 @@ The aggregator SHALL fetch up to `aggregator.maxUpstreamPages` pages per enabled
 - **WHEN** `/metrics` is scraped
 - **THEN** `aggregator_indexer_requests_total{indexer="alpha",status="success"}` has increased by 2
 - **AND** `aggregator_search_results_total{indexer="alpha"}` counts the parsed items from both pages
+
+### Requirement: Provider paging bounds and request accounting
+A provider that manages its own paging SHALL respect `aggregator.maxUpstreamPages` and `aggregator.pagingBudgetMs` as upper bounds on the upstream requests it makes for one search, SHALL satisfy the same result window through its own paging and report the same outcome fields, and every upstream request it issues MUST count as one request in the request and error metrics.
+
+#### Scenario: Provider without offset paging satisfies the same window
+- **GIVEN** a provider that pages by page number rather than by offset
+- **WHEN** a client requests a search with `offset=0&limit=10`
+- **THEN** the merged response contains at most the requested window
+- **AND** the outcome reports `upstreamTotal` and `fetchedPages`
+
+#### Scenario: Provider-owned paging respects the shared budget
+- **GIVEN** a provider that issues two upstream requests to fill one page and a paging budget of 20 ms
+- **WHEN** a client performs a search
+- **THEN** no third upstream request is made for that indexer
+- **AND** the outcome reports `fetchedPages: 1`
+
+#### Scenario: Provider upstream requests are counted
+- **GIVEN** a provider that issues two upstream requests for one logical page
+- **WHEN** the client performs a search
+- **THEN** `aggregator_indexer_requests_total` for that indexer increases by 2
+
+#### Scenario: Provider stops at the page budget
+- **GIVEN** a paging budget of 20 ms and a provider that would need a third upstream request
+- **WHEN** the client performs a search
+- **THEN** no third upstream request is made for that indexer
+- **AND** the outcome is marked partial
