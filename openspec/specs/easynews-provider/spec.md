@@ -38,7 +38,7 @@ The aggregator SHALL query the EasyNews search endpoint over HTTPS with HTTP Bas
 - **THEN** the Basic authentication header is sent only to the EasyNews service host
 
 ### Requirement: EasyNews result mapping
-The aggregator SHALL map each EasyNews result row onto a search result item, using the row's release subject as the item title, the row's identifier as a stable item identifier, and the row's published timestamp as the item publication date. The aggregator SHALL drop rows whose identifier or extension cannot be parsed, whose download signature is missing, and rows without a usable title, rather than failing the search, and MUST count the dropped rows.
+The aggregator SHALL map each EasyNews row onto a search result item: the title is the row's filename and extension — the release's actual file name — or its release subject when it carries no filename; the identifier is the row's identifier; the publication date is the row's published timestamp. The aggregator SHALL drop, not fail the search on, rows whose identifier or extension cannot be parsed, whose download signature is missing, and rows without a usable title, and MUST count them.
 
 #### Scenario: Valid row mapped to a search result item
 - **GIVEN** the EasyNews service returns a row with a subject, an identifier, an extension, and a timestamp
@@ -52,6 +52,22 @@ The aggregator SHALL map each EasyNews result row onto a search result item, usi
 - **THEN** only the valid row becomes a search result item
 - **AND** the indexer is still treated as a successful upstream request
 - **AND** the dropped row count increases by 1
+
+#### Scenario: Item title uses the posting filename
+- **GIVEN** an EasyNews row whose release subject is an opaque identifier and whose filename is a release name
+- **WHEN** the aggregator maps the response
+- **THEN** the item title is that filename with its extension
+- **AND** the item title does not contain the opaque subject
+
+#### Scenario: Release subject is used when the row carries no filename
+- **GIVEN** an EasyNews row with no filename of its own
+- **WHEN** the aggregator maps the response
+- **THEN** the item title is the row's release subject
+
+#### Scenario: Release markers in the filename are visible in the item title
+- **GIVEN** an EasyNews row whose filename contains `German.DL` and whose release subject is an opaque identifier
+- **WHEN** the aggregator maps the response
+- **THEN** the item title contains `German` and `DL`
 
 ### Requirement: EasyNews multi-page retrieval
 The aggregator SHALL retrieve up to the smaller of the configured `maxPages` and `aggregator.maxUpstreamPages` for one search and SHALL stop when the requested result window is filled, the page budget is reached, or the EasyNews service reports no further results. Every EasyNews upstream request MUST count as one upstream request in the request and error metrics. The achievable depth contributed to the advertised capabilities maximum is its `pageSize` times that page count.
@@ -69,7 +85,7 @@ The aggregator SHALL retrieve up to the smaller of the configured `maxPages` and
 - **AND** the outcome reports the request as partial
 
 ### Requirement: EasyNews season and episode matching
-For a television search the aggregator SHALL construct EasyNews queries that account for the requested season and episode, including the `SxxEyy` form, the compact `1x02` form, and absolute episode numbering, and SHALL accept a returned row only when it matches the requested season and episode.
+For a television search the aggregator SHALL construct EasyNews queries that account for the requested season and episode, including the `SxxEyy` form, the compact `1x02` form, and absolute episode numbering, and SHALL accept a returned row only when the row's item title — the row's filename with its extension, or its release subject when the row has no filename — matches the requested season and episode.
 
 #### Scenario: Season and episode are part of the query
 - **GIVEN** a client searches for a series with a season and an episode
@@ -85,6 +101,16 @@ For a television search the aggregator SHALL construct EasyNews queries that acc
 - **GIVEN** a client searches for a series episode and the EasyNews service returns a row numbered with absolute episode numbering
 - **WHEN** the aggregator maps the response
 - **THEN** that row becomes a search result item when its episode matches the requested one
+
+#### Scenario: Episode is matched against the posting filename
+- **GIVEN** an EasyNews row whose filename contains `S02E02` and whose release subject is an opaque identifier
+- **WHEN** the aggregator matches the row against a requested season and episode
+- **THEN** the row matches
+
+#### Scenario: Row for a different episode is rejected on its filename
+- **GIVEN** a client searches for season two episode two and an EasyNews row's filename contains `S02E03`
+- **WHEN** the aggregator maps the response
+- **THEN** that row does not become a search result item
 
 ### Requirement: EasyNews NZB retrieval
 When a client requests a grab link for an EasyNews item, the aggregator SHALL obtain the NZB from the EasyNews service using the download reference captured for that item and SHALL stream the NZB bytes to the client. The NZB MUST contain standard message-id segments so the client can retrieve postings over its own Usenet connection. The client MUST NOT need EasyNews credentials.
