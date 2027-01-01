@@ -13,6 +13,7 @@ import {
   warnIfPublicBaseUrlUnset,
 } from "./config";
 import { createLogger, logRequest, sanitizeUpstreamDetail, type WritableSink } from "./logger";
+import { createRuntimeDeps } from "./server";
 
 const CLIENT_KEY = "client-key-super-secret-1";
 const GRAB_SECRET = "grab-secret-that-is-at-least-32-characters-long";
@@ -104,6 +105,7 @@ test("defaults are applied when optional settings are omitted", () => {
   expect(config.aggregator.maxResults).toBe(1000);
   expect(config.aggregator.maxUpstreamPages).toBe(2);
   expect(config.aggregator.pagingBudgetMs).toBe(2500);
+  expect(config.aggregator.quotaStoreTimeoutMs).toBe(500);
   expect(config.aggregator.grabLinkTtlHours).toBe(24);
   expect(config.aggregator.upstreamUserAgent).toMatch(/Mozilla\/5\.0/);
   expect(config.aggregator.proxyUrl).toBeUndefined();
@@ -414,6 +416,38 @@ test("aggregator paging settings default and validate strictly", () => {
           [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
         );
         expect(error.message).toContain("pagingBudgetMs");
+      },
+    );
+  }
+});
+
+test("aggregator.quotaStoreTimeoutMs defaults to 500, accepts values, and rejects invalid values", () => {
+  const defaultConfig = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
+    loadRuntimeConfig(env),
+  );
+  expect(defaultConfig.aggregator.quotaStoreTimeoutMs).toBe(500);
+
+  const configured = withFixture(
+    {
+      config: baseConfig({ aggregator: { quotaStoreTimeoutMs: 2000 } }),
+      secrets: baseSecrets(),
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(configured.aggregator.quotaStoreTimeoutMs).toBe(2000);
+
+  for (const badTimeout of [0, -1, 1.5, "2000", null]) {
+    withFixture(
+      {
+        config: baseConfig({ aggregator: { quotaStoreTimeoutMs: badTimeout } }),
+        secrets: baseSecrets(),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY],
+        );
+        expect(error.message).toContain("aggregator.quotaStoreTimeoutMs");
       },
     );
   }
@@ -1163,6 +1197,62 @@ test("redisUrl and quota configuration stay out of warnings and sanitized detail
   expect(sanitizeUpstreamDetail("failed redis://host:6379/0")).not.toContain("redis://");
 });
 
+test("configured quotaStoreTimeoutMs reaches the redis quota store at startup", async () => {
+  const silent = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open() {},
+      data() {},
+      close() {},
+      error() {},
+    },
+  });
+  try {
+    const redisUrl = `redis://127.0.0.1:${silent.port}/0`;
+    const config = withFixture(
+      {
+        config: baseConfig({
+          aggregator: { quotaStoreTimeoutMs: 50 },
+          indexers: [
+            {
+              name: "alpha",
+              url: "https://alpha.example",
+              quotas: { api: { limit: 10, reset: "daily", resetTime: "00:00" } },
+            },
+          ],
+        }),
+        secrets: baseSecrets({ redisUrl }),
+      },
+      (env) => loadRuntimeConfig(env),
+    );
+    expect(config.aggregator.quotaStoreTimeoutMs).toBe(50);
+
+    let logs = "";
+    const logger = createLogger("warn", {
+      write(chunk: string) {
+        logs += chunk;
+        return true;
+      },
+    });
+    const deps = createRuntimeDeps(config, logger);
+    try {
+      const started = performance.now();
+      const decision = await deps.quotas?.reserve("alpha", "api");
+      const elapsed = performance.now() - started;
+      expect(decision?.allowed).toBe(true);
+      expect(decision?.storeUp).toBe(false);
+      expect(elapsed).toBeLessThan(300);
+      expect(elapsed).toBeGreaterThanOrEqual(20);
+      expect(logs).toContain("timed out after 50 ms");
+    } finally {
+      await deps.quotas?.close();
+    }
+  } finally {
+    silent.stop(true);
+  }
+});
+
 test("no quotas anywhere leaves runtime config stateless with no redis URL", () => {
   const config = withFixture({ config: baseConfig(), secrets: baseSecrets() }, (env) =>
     loadRuntimeConfig(env),
@@ -1348,7 +1438,7 @@ test("unknown keys at every config and secrets level fail with path, key, and ac
       config: baseConfig({ aggregator: { bogusAggregator: SENTINEL_VALUE } }),
       path: "aggregator.bogusAggregator",
       accepted:
-        "searchTimeoutMs, maxResults, maxUpstreamPages, pagingBudgetMs, grabLinkTtlHours, upstreamUserAgent, proxyUrl, dedupAcrossIndexers, languageInference, titleNormalisation, quotaDefaults",
+        "searchTimeoutMs, maxResults, maxUpstreamPages, pagingBudgetMs, quotaStoreTimeoutMs, grabLinkTtlHours, upstreamUserAgent, proxyUrl, dedupAcrossIndexers, languageInference, titleNormalisation, quotaDefaults",
     },
     {
       label: "aggregator.languageInference",

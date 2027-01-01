@@ -605,10 +605,10 @@ data-preset-badge-editorial-plate="ARCHIFY / PLATE 04">
           <path data-composition-edge-from="aiostreams" data-composition-edge-to="aggregator" data-composition-edge-id="search-5" data-composition-points="164,890;387.33333333333337,890" d="M 164 890 L 387.33333333333337 890" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" stroke-linecap="round" marker-start="url(#edge-port-default)" marker-end="url(#arrowhead)"/>
         </g>
 
-        <g data-edge-from="aggregator" data-edge-to="redis" data-edge-label="reserve (500 ms timeout)" data-edge-key="21" data-edge-id="reserve-timeout">
+        <g data-edge-from="aggregator" data-edge-to="redis" data-edge-label="reserve (default 500 ms)" data-edge-key="21" data-edge-id="reserve-timeout">
         <g data-detail="context">
           <rect x="427.8" y="900" width="170.39999999999998" height="14" rx="3" class="c-mask"/>
-          <text x="513" y="910" class="t-muted" font-size="11" text-anchor="middle">reserve (500 ms timeout)</text>
+          <text x="513" y="910" class="t-muted" font-size="11" text-anchor="middle">reserve (default 500 ms)</text>
         </g>
           <path data-composition-edge-from="aggregator" data-composition-edge-to="redis" data-composition-edge-id="reserve-timeout" data-composition-points="401.33333333333337,920;624.6666666666667,920" d="M 401.33333333333337 920 L 624.6666666666667 920" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" stroke-linecap="round" marker-start="url(#edge-port-default)" marker-end="url(#arrowhead)"/>
         </g>
@@ -970,7 +970,7 @@ data-preset-badge-editorial-plate="ARCHIFY / PLATE 04">
           <h3>Fail-open</h3>
         </div>
         <ul>
-          <li>Store errors or &gt;500 ms timeouts allow the request uncounted.</li>
+          <li>Store errors or timeouts beyond the configured quota store timeout (500 ms by default) allow the request uncounted.</li>
           <li>quota_store_up goes 0; one warning per outage and one info on recovery.</li>
           <li>The in-memory mirror feeds /metrics; captures never touch Redis.</li>
         </ul>

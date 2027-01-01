@@ -30,6 +30,7 @@ test("config.example.yaml and secrets.example.yaml load through the config loade
   expect(config.aggregator.maxResults).toBe(1000);
   expect(config.aggregator.maxUpstreamPages).toBe(2);
   expect(config.aggregator.pagingBudgetMs).toBe(2500);
+  expect(config.aggregator.quotaStoreTimeoutMs).toBe(500);
   expect(config.aggregator.searchTimeoutMs).toBe(10000);
   expect(config.aggregator.grabLinkTtlHours).toBe(24);
   expect(config.aggregator.upstreamUserAgent).toBe(DEFAULT_UPSTREAM_USER_AGENT);

@@ -67,6 +67,13 @@ aggregator:
   # Must be a positive integer. Default: 2500.
   pagingBudgetMs: 2500
 
+  # Per-operation timeout in milliseconds for the quota store's Redis
+  # connection attempt and commands (reservations and status reads). Applies
+  # to each operation separately, so a larger value can multiply the latency
+  # a search pays while Redis is unresponsive before failing open.
+  # Must be a positive integer. Default: 500.
+  quotaStoreTimeoutMs: 500
+
   # Lifetime of signed grab (NZB download) links, in hours.
   # Must be positive (fractions are allowed). Tokens are rejected at or after
   # expiry. Rotating `grabSecret` also invalidates all outstanding links.

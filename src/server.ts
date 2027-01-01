@@ -121,7 +121,7 @@ export function createRuntimeDeps(
       (config.redisUrl !== undefined
         ? createRedisQuotaStore(config.redisUrl, {
             logger,
-            timeoutMs: 500,
+            timeoutMs: config.aggregator.quotaStoreTimeoutMs,
             now: options.now,
             targets: quotaTargets.map((target) => ({
               indexer: target.indexer,

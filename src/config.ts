@@ -104,6 +104,8 @@ export interface RuntimeConfig {
     maxResults: number;
     maxUpstreamPages: number;
     pagingBudgetMs: number;
+    /** Per-operation quota store timeout in milliseconds; omitted values fall back to 500. */
+    quotaStoreTimeoutMs?: number;
     grabLinkTtlHours: number;
     upstreamUserAgent: string;
     proxyUrl?: string;
@@ -395,6 +397,7 @@ const AggregatorSchema = z
     maxResults: z.number().int().positive().default(1000),
     maxUpstreamPages: z.number().int().min(1).max(3).default(2),
     pagingBudgetMs: z.number().int().positive().default(2500),
+    quotaStoreTimeoutMs: z.number().int().positive().default(500),
     grabLinkTtlHours: z.number().positive().default(24),
     upstreamUserAgent: nonBlankString.default(DEFAULT_UPSTREAM_USER_AGENT),
     proxyUrl: proxyUrlSchema.optional(),
@@ -1208,6 +1211,7 @@ export function loadRuntimeConfig(
       maxResults: config.aggregator.maxResults,
       maxUpstreamPages: config.aggregator.maxUpstreamPages,
       pagingBudgetMs: config.aggregator.pagingBudgetMs,
+      quotaStoreTimeoutMs: config.aggregator.quotaStoreTimeoutMs,
       grabLinkTtlHours: config.aggregator.grabLinkTtlHours,
       upstreamUserAgent: config.aggregator.upstreamUserAgent,
       ...(config.aggregator.proxyUrl !== undefined && config.aggregator.proxyUrl !== ""
