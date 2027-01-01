@@ -389,6 +389,10 @@ export interface AggregatorMetrics {
   searchResultsTotal: {
     inc(indexer: string, value?: number): void;
   };
+  /** EasyNews rows dropped as unusable while reading or mapping a page. */
+  easynewsRowsDroppedTotal: {
+    inc(indexer: string, value?: number): void;
+  };
   grabsTotal: {
     inc(indexer: string): void;
   };
@@ -475,6 +479,11 @@ export function createAggregatorMetrics(
     "Total parsed upstream search results by indexer before deduplication.",
     ["indexer"],
   );
+  const easynewsRowsDropped = registry.counter(
+    "aggregator_easynews_rows_dropped_total",
+    "Total EasyNews result rows dropped as unusable by indexer.",
+    ["indexer"],
+  );
   const grabs = registry.counter(
     "aggregator_grabs_total",
     "Total successful NZB grabs by indexer.",
@@ -541,6 +550,7 @@ export function createAggregatorMetrics(
     grabDuration.preregister([indexer]);
     activeUpstream.preregister([indexer]);
     searchResults.preregister([indexer]);
+    easynewsRowsDropped.preregister([indexer]);
     grabs.preregister([indexer]);
     for (const status of UPSTREAM_STATUSES) {
       indexerRequests.preregister([indexer, status]);
@@ -589,6 +599,11 @@ export function createAggregatorMetrics(
     searchResultsTotal: {
       inc(indexer: string, value = 1): void {
         searchResults.inc([indexer], value);
+      },
+    },
+    easynewsRowsDroppedTotal: {
+      inc(indexer: string, value = 1): void {
+        easynewsRowsDropped.inc([indexer], value);
       },
     },
     grabsTotal: {

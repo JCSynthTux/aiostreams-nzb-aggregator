@@ -14,6 +14,13 @@ import {
 } from "./metrics";
 import { capsXml, errorXml, rssXml } from "./newznab";
 import {
+  assertSupportedProviders,
+  capsMaxResultsForProviders,
+  type ProviderOverrides,
+  type ProviderRegistry,
+  resolveProviders,
+} from "./provider";
+import {
   createQuotaManager,
   type QuotaManager,
   type QuotaTarget,
@@ -47,6 +54,7 @@ export interface AppDeps {
   search: SearchService;
   grab: GrabService;
   authenticator: Authenticator;
+  providers?: ProviderRegistry;
   quotas?: QuotaManager;
   now?: () => number;
   /** Initial readiness state; defaults to true. */
@@ -68,6 +76,8 @@ export interface RuntimeAppOptions {
   drainTimeoutMs?: number;
   /** Override the quota store (tests use the memory store). */
   quotaStore?: QuotaStore;
+  /** Override resolved providers keyed by indexer name (tests). */
+  providerOverrides?: ProviderOverrides;
 }
 
 /**
@@ -79,6 +89,7 @@ export function createRuntimeDeps(
   logger: Logger,
   options: RuntimeAppOptions = {},
 ): AppDeps {
+  assertSupportedProviders(config, options.providerOverrides);
   const registry = createRegistry();
   const quotaTargets: QuotaTarget[] = [];
   for (const indexer of config.indexers) {
@@ -146,6 +157,10 @@ export function createRuntimeDeps(
     }
   }
   const upstream = createUpstreamClient({ metrics, logger });
+  const providers = resolveProviders(
+    { config, metrics, logger, upstream, quotas, now: options.now },
+    options.providerOverrides,
+  );
   const search = createSearchService({
     config,
     metrics,
@@ -153,6 +168,7 @@ export function createRuntimeDeps(
     upstream,
     quotas,
     now: options.now,
+    providers,
   });
   const grab = createGrabService({
     config,
@@ -172,6 +188,7 @@ export function createRuntimeDeps(
     search,
     grab,
     authenticator,
+    providers,
     quotas,
     now: options.now,
     ready: options.ready,
@@ -352,7 +369,7 @@ function extractSearchParams(url: URL): SearchParams {
 }
 
 export function createApp(deps: AppDeps): App {
-  const { config, logger, registry, search, grab, authenticator, quotas } = deps;
+  const { config, logger, registry, search, grab, authenticator, providers, quotas } = deps;
   const nowMs = deps.now ?? Date.now;
   const drainTimeoutMs = deps.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   const configuredBaseUrl =
@@ -404,7 +421,10 @@ export function createApp(deps: AppDeps): App {
     if (t === "caps") {
       const body = capsXml({
         name: config.server.name,
-        maxResults: capsMaxResults(config),
+        maxResults:
+          providers !== undefined
+            ? capsMaxResultsForProviders(config, providers)
+            : capsMaxResults(config),
         defaultLimit: 100,
         defaultCats: config.aggregator.defaultCats,
       });

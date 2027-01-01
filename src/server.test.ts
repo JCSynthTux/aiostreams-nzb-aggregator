@@ -3,10 +3,16 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AUTH_ERROR_DESCRIPTION, AUTH_ERROR_STATUS } from "./auth";
-import { DEFAULT_CATS, type ResolvedIndexer, type RuntimeConfig } from "./config";
+import {
+  DEFAULT_CATS,
+  EASYNEWS_BASE_URL,
+  type ResolvedIndexer,
+  type RuntimeConfig,
+} from "./config";
 import { createLogger, type LogLevel, type WritableSink } from "./logger";
 import type { AggregatorMetrics, MetricsRegistry } from "./metrics";
 import { xmlEscape } from "./newznab";
+import type { ProviderOverrides, UpstreamProvider } from "./provider";
 import { type App, type AppDeps, createApp, createRuntimeDeps } from "./server";
 
 const CLIENT_KEY = "client-key";
@@ -180,6 +186,7 @@ function createHarness(
     ready?: boolean;
     drainTimeoutMs?: number;
     deps?: Partial<AppDeps>;
+    providerOverrides?: ProviderOverrides;
   } = {},
 ): Harness {
   let buffer = "";
@@ -194,6 +201,7 @@ function createHarness(
     now: options.now,
     ready: options.ready,
     drainTimeoutMs: options.drainTimeoutMs,
+    providerOverrides: options.providerOverrides,
   });
   const deps: AppDeps = { ...baseDeps, ...(options.deps ?? {}) };
   const app = createApp(deps);
@@ -1142,6 +1150,98 @@ test("entrypoint exits non-zero before listening on invalid PORT or invalid conf
       expect(await portAcceptsHttp(port)).toBe(false);
     }
   } finally {
+    files.cleanup();
+  }
+});
+
+test("caps limits max sums each enabled provider's achievable depth", async () => {
+  const makeCapsProvider = (indexer: ResolvedIndexer, depth: number): UpstreamProvider => ({
+    indexer,
+    supportsCategories: false,
+    usesNewznabQueryParameters: false,
+    achievableDepth: () => depth,
+    async search() {
+      return { items: [], status: "success", fetchedPages: 0 };
+    },
+    async grab() {
+      return { ok: false, status: 500, errorXml: '<error code="900"/>' };
+    },
+  });
+  const alpha = makeIndexer("https://alpha.example", { name: "alpha", maxUpstreamLimit: 100 });
+  const beta = makeIndexer("https://beta.example", { name: "beta", maxUpstreamLimit: 100 });
+  const gamma = makeIndexer(EASYNEWS_BASE_URL, {
+    name: "gamma",
+    provider: "easynews",
+    apiKey: "",
+  });
+  const disabledNewznab = makeIndexer("https://delta.example", {
+    name: "delta",
+    maxUpstreamLimit: 100,
+    enabled: false,
+  });
+  const disabledEasynews = makeIndexer(EASYNEWS_BASE_URL, {
+    name: "epsilon",
+    provider: "easynews",
+    apiKey: "",
+    enabled: false,
+  });
+  const providerOverrides = new Map<string, UpstreamProvider>([
+    ["gamma", makeCapsProvider(gamma, 250)],
+    ["epsilon", makeCapsProvider(disabledEasynews, 999)],
+  ]);
+  const harness = createHarness(
+    makeConfig({
+      aggregator: { maxResults: 1000, maxUpstreamPages: 2 },
+      indexers: [alpha, beta, gamma, disabledNewznab, disabledEasynews],
+    }),
+    { providerOverrides },
+  );
+  const response = await harness.app.request(`/api?t=caps&apikey=${CLIENT_KEY}`);
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  // alpha (100 * 2) + beta (100 * 2) + gamma (250) = 650; disabled indexers excluded.
+  expect(body).toContain('<limits max="650" default="100"/>');
+  expect(body).toContain('<server title="Test Aggregator"');
+});
+
+test("entrypoint starts cleanly with provider easynews", async () => {
+  const port = await getFreePort();
+  const username = "easynews-startup-user";
+  const password = "easynews-startup-pass";
+  const files = makeTempFiles(
+    {
+      indexers: [{ name: "easynews", url: EASYNEWS_BASE_URL, provider: "easynews" }],
+    },
+    {
+      auth: { apiKeys: [CLIENT_KEY] },
+      grabSecret: GRAB_SECRET,
+      indexers: [{ name: "easynews", username, password }],
+    },
+  );
+  const spawned = spawnEntrypoint({
+    PORT: String(port),
+    CONFIG_PATH: files.configPath,
+    SECRETS_PATH: files.secretsPath,
+  });
+  try {
+    const health = await waitForHttpStatus(`http://127.0.0.1:${port}/healthz`, 200);
+    await health.text();
+    spawned.proc.kill("SIGTERM");
+    const exitCode = await withTimeout(spawned.proc.exited, 5000, "easynews shutdown exit");
+    expect(exitCode).toBe(0);
+    const [stdout, stderr] = await Promise.all([spawned.stdout, spawned.stderr]);
+    const lines = parseJsonLines(stdout);
+    expect(lines.some((line) => line.msg === "server listening")).toBe(true);
+    expect(stdout).not.toContain("not yet available");
+    expect(stdout).not.toContain(username);
+    expect(stdout).not.toContain(password);
+    expect(stdout).not.toContain(GRAB_SECRET);
+    expect(stderr).not.toContain(password);
+  } finally {
+    if (spawned.proc.exitCode === null) {
+      spawned.proc.kill("SIGKILL");
+      await spawned.proc.exited;
+    }
     files.cleanup();
   }
 });
