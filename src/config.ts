@@ -23,6 +23,20 @@ export class ConfigError extends Error {
   }
 }
 
+export const EASYNEWS_BASE_URL = "https://members.easynews.com";
+
+export type IndexerProvider = "newznab" | "easynews";
+
+export interface EasynewsSettings {
+  pageSize: number;
+  maxPages: number;
+  concurrency: number;
+  maxConsecutiveFailures: number;
+}
+
+export type SecretsIndexerEntry =
+  { name: string; apiKey: string } | { name: string; username: string; password: string };
+
 export type CatMode = "passthrough" | "strip";
 
 export interface ResolvedQuota {
@@ -51,6 +65,8 @@ export interface TitleNormalisationConfig {
 
 export interface ResolvedIndexer {
   name: string;
+  /** Indexer protocol; loaded configuration always populates this (`newznab` when omitted). */
+  provider?: IndexerProvider;
   /** Origin of the configured upstream base URL, without a trailing slash. */
   url: string;
   apiPath: string;
@@ -66,9 +82,15 @@ export interface ResolvedIndexer {
   grabHosts: string[];
   /** Maximum upstream `limit` for this indexer; defaults to aggregator.maxResults. */
   maxUpstreamLimit: number;
+  /** Resolved EasyNews settings for `provider: easynews`; absent otherwise. */
+  easynews?: EasynewsSettings;
   /** Optional per-unit quota configuration (api and/or nzb). */
   quotas?: IndexerQuotas;
+  /** Newznab API key; empty for EasyNews indexers and disabled indexers without one. */
   apiKey: string;
+  /** EasyNews credentials for `provider: easynews`; absent otherwise. */
+  username?: string;
+  password?: string;
 }
 
 export interface RuntimeConfig {
@@ -304,10 +326,31 @@ const IndexerQuotasInputSchema = z.union(
   },
 );
 
+const indexerProviderSchema = z
+  .enum(["newznab", "easynews"], { error: "must be one of newznab, easynews" })
+  .default("newznab");
+
+const integerInRangeSchema = (min: number, max: number) => {
+  const message = `must be an integer between ${min} and ${max}`;
+  return z.number({ error: message }).int(message).min(min, message).max(max, message);
+};
+
+const EasynewsSettingsSchema = z
+  .object({
+    pageSize: integerInRangeSchema(1, 1000).default(1000),
+    maxPages: integerInRangeSchema(1, 10).default(3),
+    concurrency: integerInRangeSchema(1, 2).default(1),
+    maxConsecutiveFailures: integerInRangeSchema(1, 10).default(3),
+  })
+  .strict();
+
+const DEFAULT_EASYNEWS_SETTINGS: EasynewsSettings = EasynewsSettingsSchema.parse({});
+
 const IndexerSchema = z
   .object({
     name: nonBlankString,
     url: indexerUrlSchema,
+    provider: indexerProviderSchema,
     apiPath: apiPathSchema.default("/api"),
     enabled: z.boolean().default(true),
     timeoutMs: z.number().int().positive().optional(),
@@ -318,6 +361,7 @@ const IndexerSchema = z
     catMap: catMapSchema.optional(),
     grabHosts: z.array(grabHostSchema).default([]),
     maxUpstreamLimit: z.number().int().positive().optional(),
+    easynews: EasynewsSettingsSchema.optional(),
     quotas: IndexerQuotasInputSchema.optional(),
   })
   .strict();
@@ -380,6 +424,60 @@ const ConfigSchema = z
   })
   .strict();
 
+const SecretIndexerEntrySchema = z
+  .object({
+    name: z.string(),
+    apiKey: z.string().optional(),
+    username: z.string().optional(),
+    password: z.string().optional(),
+  })
+  .strict()
+  .superRefine((entry, ctx) => {
+    const hasApiKey = entry.apiKey !== undefined;
+    const hasUsername = entry.username !== undefined;
+    const hasPassword = entry.password !== undefined;
+    if (hasApiKey && (hasUsername || hasPassword)) {
+      if (hasUsername) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["username"],
+          message: `cannot be combined with 'apiKey' for indexer "${entry.name}"; use either { name, apiKey } or { name, username, password }`,
+        });
+      }
+      if (hasPassword) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["password"],
+          message: `cannot be combined with 'apiKey' for indexer "${entry.name}"; use either { name, apiKey } or { name, username, password }`,
+        });
+      }
+      return;
+    }
+    if (!hasApiKey && !hasUsername && !hasPassword) {
+      ctx.addIssue({
+        code: "custom",
+        message: `must set either 'apiKey' or both 'username' and 'password' for indexer "${entry.name}"`,
+      });
+      return;
+    }
+    if (!hasApiKey) {
+      if (!hasUsername) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["username"],
+          message: "must be set when 'password' is present",
+        });
+      }
+      if (!hasPassword) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["password"],
+          message: "must be set when 'username' is present",
+        });
+      }
+    }
+  });
+
 const SecretsSchema = z
   .object({
     auth: z
@@ -389,18 +487,16 @@ const SecretsSchema = z
       .strict(),
     grabSecret: z.string(),
     redisUrl: z.string().optional(),
-    indexers: z
-      .array(
-        z
-          .object({
-            name: z.string(),
-            apiKey: z.string(),
-          })
-          .strict(),
-      )
-      .default([]),
+    indexers: z.array(SecretIndexerEntrySchema).default([]),
   })
   .strict();
+
+interface LoadedSecrets {
+  auth: { apiKeys: string[] };
+  grabSecret: string;
+  redisUrl?: string;
+  indexers: SecretsIndexerEntry[];
+}
 
 function isValidRedisUrl(value: string): boolean {
   try {
@@ -524,17 +620,27 @@ function acceptedKeysAtPath(root: z.ZodType, path: PropertyKey[]): string[] | un
   return undefined;
 }
 
-function formatZodError(label: string, error: z.ZodError, schema: z.ZodType): ConfigError {
+type AcceptedKeysResolver = (path: PropertyKey[]) => string[] | undefined;
+
+function formatUnrecognizedKeyDetail(path: string, accepted: readonly string[]): string {
+  const acceptedText = accepted.length > 0 ? accepted.join(", ") : "(none)";
+  return `${path}: unrecognized key; accepted keys: ${acceptedText}`;
+}
+
+function formatZodError(
+  label: string,
+  error: z.ZodError,
+  schema: z.ZodType,
+  resolveAcceptedKeys?: AcceptedKeysResolver,
+): ConfigError {
   const details: string[] = [];
   for (const issue of flattenZodIssues(error.issues)) {
     if (issue.code === "unrecognized_keys" && issue.keys !== undefined && issue.keys.length > 0) {
-      const accepted = acceptedKeysAtPath(schema, issue.path) ?? [];
-      const acceptedText = accepted.length > 0 ? accepted.join(", ") : "(none)";
+      const accepted =
+        resolveAcceptedKeys?.(issue.path) ?? acceptedKeysAtPath(schema, issue.path) ?? [];
       for (const key of issue.keys) {
         const path = [...issue.path, key].map(String).join(".");
-        details.push(
-          `${path.length > 0 ? path : "(root)"}: unrecognized key; accepted keys: ${acceptedText}`,
-        );
+        details.push(formatUnrecognizedKeyDetail(path.length > 0 ? path : "(root)", accepted));
       }
       continue;
     }
@@ -580,6 +686,110 @@ function stripExtensionKeys(value: unknown): unknown {
     stripped[key] = stripExtensionKeys(nested);
   }
   return stripped;
+}
+
+function hasOwnValue(record: Record<string, unknown>, key: string): boolean {
+  return Object.hasOwn(record, key) && record[key] !== undefined;
+}
+
+const NEWZNAB_ONLY_INDEXER_KEYS = [
+  "apiPath",
+  "catMode",
+  "catMap",
+  "grabHosts",
+  "maxUpstreamLimit",
+] as const;
+
+const INDEXER_ACCEPTED_KEYS: Record<IndexerProvider, readonly string[]> = {
+  newznab: [
+    "name",
+    "url",
+    "provider",
+    "apiPath",
+    "enabled",
+    "timeoutMs",
+    "userAgent",
+    "proxyUrl",
+    "priority",
+    "catMode",
+    "catMap",
+    "grabHosts",
+    "maxUpstreamLimit",
+    "quotas",
+  ],
+  easynews: [
+    "name",
+    "url",
+    "provider",
+    "enabled",
+    "timeoutMs",
+    "userAgent",
+    "proxyUrl",
+    "priority",
+    "easynews",
+    "quotas",
+  ],
+};
+
+function rawIndexerProvider(indexer: Record<string, unknown>): IndexerProvider | undefined {
+  const value = indexer.provider === undefined ? "newznab" : indexer.provider;
+  return value === "newznab" || value === "easynews" ? value : undefined;
+}
+
+function acceptedIndexerKeysResolver(raw: Record<string, unknown>): AcceptedKeysResolver {
+  return (path) => {
+    if (path.length !== 2 || path[0] !== "indexers" || typeof path[1] !== "number") {
+      return undefined;
+    }
+    const indexers = raw.indexers;
+    if (!Array.isArray(indexers)) {
+      return undefined;
+    }
+    const indexer = indexers[path[1]];
+    if (!isRecord(indexer)) {
+      return undefined;
+    }
+    const provider = rawIndexerProvider(indexer);
+    return provider === undefined ? undefined : [...INDEXER_ACCEPTED_KEYS[provider]];
+  };
+}
+
+function rejectProviderScopedIndexerKeys(raw: Record<string, unknown>): void {
+  if (!Array.isArray(raw.indexers)) {
+    return;
+  }
+  const details: string[] = [];
+  raw.indexers.forEach((indexer, index) => {
+    if (!isRecord(indexer)) {
+      return;
+    }
+    const provider = rawIndexerProvider(indexer);
+    if (provider === undefined) {
+      return;
+    }
+    const accepted = INDEXER_ACCEPTED_KEYS[provider];
+    const offendingKeys =
+      provider === "easynews"
+        ? NEWZNAB_ONLY_INDEXER_KEYS.filter((key) => hasOwnValue(indexer, key))
+        : hasOwnValue(indexer, "easynews")
+          ? ["easynews"]
+          : [];
+    const label =
+      typeof indexer.name === "string" && indexer.name.trim().length > 0
+        ? ` (indexer "${indexer.name.trim()}")`
+        : "";
+    for (const key of offendingKeys) {
+      const path = `indexers.${index}.${key}`;
+      details.push(`${formatUnrecognizedKeyDetail(path, accepted)}${label}`);
+    }
+  });
+  if (details.length > 0) {
+    throw new ConfigError(`Invalid configuration: ${details.slice(0, 8).join("; ")}`);
+  }
+}
+
+function isEasynewsBaseUrl(value: string): boolean {
+  return value === EASYNEWS_BASE_URL;
 }
 
 function rejectLegacyQuotaKeyShapes(raw: Record<string, unknown>): void {
@@ -656,10 +866,28 @@ function loadConfigDocument(raw: unknown): z.infer<typeof ConfigSchema> {
   const cleaned = stripExtensionKeys(raw) as Record<string, unknown>;
   rejectLegacyQuotaKeyShapes(cleaned);
   rejectUnsupportedQuotaLimitForms(cleaned);
+  rejectProviderScopedIndexerKeys(cleaned);
 
   const parsed = ConfigSchema.safeParse(cleaned);
   if (!parsed.success) {
-    throw formatZodError("configuration", parsed.error, ConfigSchema);
+    throw formatZodError(
+      "configuration",
+      parsed.error,
+      ConfigSchema,
+      acceptedIndexerKeysResolver(cleaned),
+    );
+  }
+
+  const urlDetails: string[] = [];
+  parsed.data.indexers.forEach((indexer, index) => {
+    if (indexer.provider === "easynews" && !isEasynewsBaseUrl(indexer.url)) {
+      urlDetails.push(
+        `indexers.${index}.url: must be exactly ${EASYNEWS_BASE_URL} for provider easynews (indexer "${indexer.name}")`,
+      );
+    }
+  });
+  if (urlDetails.length > 0) {
+    throw new ConfigError(`Invalid configuration: ${urlDetails.slice(0, 8).join("; ")}`);
   }
 
   const seenNames = new Set<string>();
@@ -673,7 +901,16 @@ function loadConfigDocument(raw: unknown): z.infer<typeof ConfigSchema> {
   return parsed.data;
 }
 
-function loadSecretsDocument(raw: unknown): z.infer<typeof SecretsSchema> {
+function toSecretsIndexerEntry(
+  entry: z.infer<typeof SecretIndexerEntrySchema>,
+): SecretsIndexerEntry {
+  if (entry.apiKey !== undefined) {
+    return { name: entry.name, apiKey: entry.apiKey };
+  }
+  return { name: entry.name, username: entry.username ?? "", password: entry.password ?? "" };
+}
+
+function loadSecretsDocument(raw: unknown): LoadedSecrets {
   if (!isRecord(raw)) {
     throw new ConfigError("Invalid secrets: root document must be a mapping");
   }
@@ -699,6 +936,7 @@ function loadSecretsDocument(raw: unknown): z.infer<typeof SecretsSchema> {
   }
 
   const seenSecretNames = new Set<string>();
+  const indexers: SecretsIndexerEntry[] = [];
   for (const entry of secrets.indexers) {
     if (entry.name.trim().length === 0) {
       throw new ConfigError("Invalid secrets: indexers entries must have a non-empty name");
@@ -707,9 +945,15 @@ function loadSecretsDocument(raw: unknown): z.infer<typeof SecretsSchema> {
       throw new ConfigError(`Invalid secrets: duplicate indexer entry for "${entry.name}"`);
     }
     seenSecretNames.add(entry.name);
+    indexers.push(toSecretsIndexerEntry(entry));
   }
 
-  return secrets;
+  return {
+    auth: { apiKeys: [...secrets.auth.apiKeys] },
+    grabSecret: secrets.grabSecret,
+    ...(secrets.redisUrl !== undefined ? { redisUrl: secrets.redisUrl } : {}),
+    indexers,
+  };
 }
 
 function normalizePublicBaseUrl(value: string): string {
@@ -785,10 +1029,54 @@ function resolveQuotas(
   return quotas.api === undefined && quotas.nzb === undefined ? undefined : quotas;
 }
 
+type ResolvedIndexerCredentials =
+  | { provider: "newznab"; apiKey: string }
+  | { provider: "easynews"; username: string; password: string };
+
+function resolveIndexerCredentials(
+  configured: z.infer<typeof IndexerSchema>,
+  entry: SecretsIndexerEntry | undefined,
+): ResolvedIndexerCredentials {
+  if (configured.provider === "easynews") {
+    if (entry !== undefined && "apiKey" in entry) {
+      throw new ConfigError(
+        `Invalid secrets: indexer "${configured.name}" uses provider easynews but its secrets entry has an unexpected key 'apiKey'; expected EasyNews credentials 'username' and 'password'`,
+      );
+    }
+    const username = entry?.username ?? "";
+    const password = entry?.password ?? "";
+    if (configured.enabled) {
+      const missing: string[] = [];
+      if (username.trim().length === 0) {
+        missing.push("username");
+      }
+      if (password.trim().length === 0) {
+        missing.push("password");
+      }
+      if (missing.length > 0) {
+        throw new ConfigError(
+          `Enabled indexer "${configured.name}" is missing EasyNews credentials: ${missing.join(" and ")}`,
+        );
+      }
+    }
+    return { provider: "easynews", username, password };
+  }
+  if (entry !== undefined && "username" in entry) {
+    throw new ConfigError(
+      `Invalid secrets: indexer "${configured.name}" uses provider newznab but its secrets entry has unexpected keys 'username' and 'password'; expected an 'apiKey' entry`,
+    );
+  }
+  const apiKey = entry?.apiKey ?? "";
+  if (configured.enabled && apiKey.trim().length === 0) {
+    throw new ConfigError(`Enabled indexer "${configured.name}" is missing an API key`);
+  }
+  return { provider: "newznab", apiKey };
+}
+
 function resolveIndexer(
   configured: z.infer<typeof IndexerSchema>,
   aggregator: z.infer<typeof AggregatorSchema>,
-  apiKey: string,
+  credentials: ResolvedIndexerCredentials,
   quotas: IndexerQuotas | undefined,
 ): ResolvedIndexer {
   const parsedUrl = new URL(configured.url);
@@ -805,6 +1093,7 @@ function resolveIndexer(
 
   return {
     name: configured.name,
+    provider: configured.provider,
     url: parsedUrl.origin,
     apiPath: configured.apiPath,
     enabled: configured.enabled,
@@ -816,8 +1105,16 @@ function resolveIndexer(
     catMap: configured.catMap,
     grabHosts: Array.from(new Set(configured.grabHosts.map((host) => host.toLowerCase()))),
     maxUpstreamLimit: configured.maxUpstreamLimit ?? aggregator.maxResults,
+    ...(credentials.provider === "easynews"
+      ? {
+          easynews: configured.easynews ?? { ...DEFAULT_EASYNEWS_SETTINGS },
+        }
+      : {}),
     ...(quotas !== undefined ? { quotas } : {}),
-    apiKey,
+    apiKey: credentials.provider === "newznab" ? credentials.apiKey : "",
+    ...(credentials.provider === "easynews"
+      ? { username: credentials.username, password: credentials.password }
+      : {}),
   };
 }
 
@@ -851,18 +1148,15 @@ export function loadRuntimeConfig(
   const secretsRaw = readYamlFile(secretsPath, "secrets");
   const secrets = loadSecretsDocument(secretsRaw);
 
-  const secretKeys = new Map<string, string>();
+  const secretEntries = new Map<string, SecretsIndexerEntry>();
   for (const entry of secrets.indexers) {
-    secretKeys.set(entry.name, entry.apiKey);
+    secretEntries.set(entry.name, entry);
   }
 
   const indexers: ResolvedIndexer[] = config.indexers.map((configured, index) => {
-    const apiKey = secretKeys.get(configured.name) ?? "";
-    if (configured.enabled && apiKey.trim().length === 0) {
-      throw new ConfigError(`Enabled indexer "${configured.name}" is missing an API key`);
-    }
+    const credentials = resolveIndexerCredentials(configured, secretEntries.get(configured.name));
     const quotas = resolveQuotas(configured.quotas, config.aggregator.quotaDefaults, index);
-    return resolveIndexer(configured, config.aggregator, apiKey, quotas);
+    return resolveIndexer(configured, config.aggregator, credentials, quotas);
   });
 
   const finiteQuotasConfigured = indexers.some(

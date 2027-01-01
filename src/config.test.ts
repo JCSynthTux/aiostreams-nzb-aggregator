@@ -1393,7 +1393,7 @@ test("unknown keys at every config and secrets level fail with path, key, and ac
       }),
       path: "indexers.0.bogusIndexer",
       accepted:
-        "name, url, apiPath, enabled, timeoutMs, userAgent, proxyUrl, priority, catMode, catMap, grabHosts, maxUpstreamLimit, quotas",
+        "name, url, provider, apiPath, enabled, timeoutMs, userAgent, proxyUrl, priority, catMode, catMap, grabHosts, maxUpstreamLimit, quotas",
     },
     {
       label: "indexer quotas",
@@ -1444,7 +1444,7 @@ test("unknown keys at every config and secrets level fail with path, key, and ac
         indexers: [{ name: "alpha", apiKey: UPSTREAM_KEY, bogusSecretEntry: SENTINEL_VALUE }],
       }),
       path: "indexers.0.bogusSecretEntry",
-      accepted: "name, apiKey",
+      accepted: "name, apiKey, username, password",
     },
   ];
 
