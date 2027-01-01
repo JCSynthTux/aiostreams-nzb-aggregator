@@ -264,17 +264,21 @@ const quotaTimezoneSchema = z
   .string()
   .refine(isValidTimeZone, { message: "must be a valid IANA time zone" });
 
-const PartialQuotaSchema = z.object({
-  limit: quotaLimitSchema.optional(),
-  reset: z.enum(["daily"], { error: "must be daily" }).optional(),
-  resetTime: quotaResetTimeSchema.optional(),
-  timezone: quotaTimezoneSchema.optional(),
-});
+const PartialQuotaSchema = z
+  .object({
+    limit: quotaLimitSchema.optional(),
+    reset: z.enum(["daily"], { error: "must be daily" }).optional(),
+    resetTime: quotaResetTimeSchema.optional(),
+    timezone: quotaTimezoneSchema.optional(),
+  })
+  .strict();
 
-const PartialQuotasSchema = z.object({
-  api: PartialQuotaSchema.optional(),
-  nzb: PartialQuotaSchema.optional(),
-});
+const PartialQuotasSchema = z
+  .object({
+    api: PartialQuotaSchema.optional(),
+    nzb: PartialQuotaSchema.optional(),
+  })
+  .strict();
 
 const UnlimitedQuotaSchema = z.literal("unlimited", {
   error: 'must be "unlimited" or a quota mapping',
@@ -287,10 +291,12 @@ const QuotaUnitInputSchema = z.union([UnlimitedQuotaSchema, PartialQuotaSchema],
 const IndexerQuotasInputSchema = z.union(
   [
     UnlimitedQuotaSchema,
-    z.object({
-      api: QuotaUnitInputSchema.optional(),
-      nzb: QuotaUnitInputSchema.optional(),
-    }),
+    z
+      .object({
+        api: QuotaUnitInputSchema.optional(),
+        nzb: QuotaUnitInputSchema.optional(),
+      })
+      .strict(),
   ],
   {
     error:
@@ -298,81 +304,103 @@ const IndexerQuotasInputSchema = z.union(
   },
 );
 
-const IndexerSchema = z.object({
-  name: nonBlankString,
-  url: indexerUrlSchema,
-  apiPath: apiPathSchema.default("/api"),
-  enabled: z.boolean().default(true),
-  timeoutMs: z.number().int().positive().optional(),
-  userAgent: nonBlankString.optional(),
-  proxyUrl: proxyUrlSchema.optional(),
-  priority: z.number().int().default(100),
-  catMode: z.enum(["passthrough", "strip"]).default("passthrough"),
-  catMap: catMapSchema.optional(),
-  grabHosts: z.array(grabHostSchema).default([]),
-  maxUpstreamLimit: z.number().int().positive().optional(),
-  quotas: IndexerQuotasInputSchema.optional(),
-});
+const IndexerSchema = z
+  .object({
+    name: nonBlankString,
+    url: indexerUrlSchema,
+    apiPath: apiPathSchema.default("/api"),
+    enabled: z.boolean().default(true),
+    timeoutMs: z.number().int().positive().optional(),
+    userAgent: nonBlankString.optional(),
+    proxyUrl: proxyUrlSchema.optional(),
+    priority: z.number().int().default(100),
+    catMode: z.enum(["passthrough", "strip"]).default("passthrough"),
+    catMap: catMapSchema.optional(),
+    grabHosts: z.array(grabHostSchema).default([]),
+    maxUpstreamLimit: z.number().int().positive().optional(),
+    quotas: IndexerQuotasInputSchema.optional(),
+  })
+  .strict();
 
-const ServerSchema = z.object({
-  port: z.number().int().min(1).max(65535).default(8080),
-  publicBaseUrl: publicBaseUrlSchema.optional(),
-  name: nonBlankString.default("aiostreams-nzb-aggregator"),
-});
+const ServerSchema = z
+  .object({
+    port: z.number().int().min(1).max(65535).default(8080),
+    publicBaseUrl: publicBaseUrlSchema.optional(),
+    name: nonBlankString.default("aiostreams-nzb-aggregator"),
+  })
+  .strict();
 
-const LanguageInferenceSchema = z.object({
-  enabled: z.boolean({ error: "must be a boolean" }).default(false),
-  minConfidence: z
-    .enum(["high", "medium"], { error: "must be one of high, medium" })
-    .default("high"),
-});
+const LanguageInferenceSchema = z
+  .object({
+    enabled: z.boolean({ error: "must be a boolean" }).default(false),
+    minConfidence: z
+      .enum(["high", "medium"], { error: "must be one of high, medium" })
+      .default("high"),
+  })
+  .strict();
 
-const TitleNormalisationSchema = z.object({
-  enabled: z.boolean({ error: "must be a boolean" }).default(false),
-});
+const TitleNormalisationSchema = z
+  .object({
+    enabled: z.boolean({ error: "must be a boolean" }).default(false),
+  })
+  .strict();
 
-const AggregatorSchema = z.object({
-  searchTimeoutMs: z.number().int().positive().default(10000),
-  maxResults: z.number().int().positive().default(1000),
-  maxUpstreamPages: z.number().int().min(1).max(3).default(2),
-  pagingBudgetMs: z.number().int().positive().default(2500),
-  grabLinkTtlHours: z.number().positive().default(24),
-  upstreamUserAgent: nonBlankString.default(DEFAULT_UPSTREAM_USER_AGENT),
-  proxyUrl: proxyUrlSchema.optional(),
-  dedupAcrossIndexers: z.boolean({ error: "must be a boolean" }).default(false),
-  languageInference: LanguageInferenceSchema.default({
-    enabled: false,
-    minConfidence: "high",
-  }),
-  titleNormalisation: TitleNormalisationSchema.default({ enabled: false }),
-  quotaDefaults: PartialQuotasSchema.default({}),
-});
-
-const LoggingSchema = z.object({
-  level: z.enum(LOG_LEVELS, { error: "must be one of debug, info, warn, error" }).default("info"),
-  logTitles: z.boolean({ error: "must be a boolean" }).default(false),
-});
-
-const ConfigSchema = z.object({
-  server: ServerSchema,
-  aggregator: AggregatorSchema,
-  logging: LoggingSchema,
-  indexers: z.array(IndexerSchema),
-});
-
-const SecretsSchema = z.object({
-  auth: z.object({
-    apiKeys: z.array(z.string()),
-  }),
-  grabSecret: z.string(),
-  redisUrl: z.string().optional(),
-  indexers: z.array(
-    z.object({
-      name: z.string(),
-      apiKey: z.string(),
+const AggregatorSchema = z
+  .object({
+    searchTimeoutMs: z.number().int().positive().default(10000),
+    maxResults: z.number().int().positive().default(1000),
+    maxUpstreamPages: z.number().int().min(1).max(3).default(2),
+    pagingBudgetMs: z.number().int().positive().default(2500),
+    grabLinkTtlHours: z.number().positive().default(24),
+    upstreamUserAgent: nonBlankString.default(DEFAULT_UPSTREAM_USER_AGENT),
+    proxyUrl: proxyUrlSchema.optional(),
+    dedupAcrossIndexers: z.boolean({ error: "must be a boolean" }).default(false),
+    languageInference: LanguageInferenceSchema.default({
+      enabled: false,
+      minConfidence: "high",
     }),
-  ),
-});
+    titleNormalisation: TitleNormalisationSchema.default({ enabled: false }),
+    quotaDefaults: PartialQuotasSchema.default({}),
+  })
+  .strict();
+
+const LoggingSchema = z
+  .object({
+    level: z.enum(LOG_LEVELS, { error: "must be one of debug, info, warn, error" }).default("info"),
+    logTitles: z.boolean({ error: "must be a boolean" }).default(false),
+  })
+  .strict();
+
+const ConfigSchema = z
+  .object({
+    server: ServerSchema.default(ServerSchema.parse({})),
+    aggregator: AggregatorSchema.default(AggregatorSchema.parse({})),
+    logging: LoggingSchema.default(LoggingSchema.parse({})),
+    indexers: z.array(IndexerSchema).default([]),
+  })
+  .strict();
+
+const SecretsSchema = z
+  .object({
+    auth: z
+      .object({
+        apiKeys: z.array(z.string()),
+      })
+      .strict(),
+    grabSecret: z.string(),
+    redisUrl: z.string().optional(),
+    indexers: z
+      .array(
+        z
+          .object({
+            name: z.string(),
+            apiKey: z.string(),
+          })
+          .strict(),
+      )
+      .default([]),
+  })
+  .strict();
 
 function isValidRedisUrl(value: string): boolean {
   try {
@@ -388,6 +416,8 @@ function isValidRedisUrl(value: string): boolean {
 interface FlattenedZodIssue {
   path: PropertyKey[];
   message: string;
+  code?: string;
+  keys?: string[];
 }
 
 function flattenZodIssues(
@@ -405,23 +435,113 @@ function flattenZodIssues(
       if (moreSpecific.length > 0) {
         flattened.push(...moreSpecific);
       } else {
-        flattened.push({ path, message: issue.message });
+        flattened.push({ path, message: issue.message, code: issue.code });
       }
       continue;
     }
-    flattened.push({ path, message: issue.message });
+    flattened.push({
+      path,
+      message: issue.message,
+      code: issue.code,
+      ...(issue.code === "unrecognized_keys" ? { keys: issue.keys } : {}),
+    });
   }
   return flattened;
 }
 
-function formatZodError(label: string, error: z.ZodError): ConfigError {
-  const details = flattenZodIssues(error.issues)
-    .slice(0, 8)
-    .map((issue) => {
-      const path = issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)";
-      return `${path}: ${issue.message}`;
-    });
-  return new ConfigError(`Invalid ${label}: ${details.join("; ")}`);
+function unwrapSchema(schema: z.ZodType): z.ZodType {
+  let current: z.ZodType = schema;
+  while (
+    current instanceof z.ZodOptional ||
+    current instanceof z.ZodDefault ||
+    current instanceof z.ZodNullable
+  ) {
+    current = current.unwrap() as z.ZodType;
+  }
+  return current;
+}
+
+function stepSchema(schema: z.ZodType, segment: PropertyKey): z.ZodType | undefined {
+  const current = unwrapSchema(schema);
+  if (current instanceof z.ZodObject) {
+    if (typeof segment !== "string") {
+      return undefined;
+    }
+    const shape = current.shape as Record<string, z.ZodType>;
+    return shape[segment];
+  }
+  if (current instanceof z.ZodArray) {
+    if (typeof segment !== "number") {
+      return undefined;
+    }
+    return current.element as z.ZodType;
+  }
+  if (current instanceof z.ZodUnion) {
+    for (const option of current.options as readonly z.ZodType[]) {
+      const resolved = stepSchema(option, segment);
+      if (resolved !== undefined) {
+        return resolved;
+      }
+    }
+  }
+  return undefined;
+}
+
+function schemaAtPath(root: z.ZodType, path: PropertyKey[]): z.ZodType | undefined {
+  let current: z.ZodType | undefined = root;
+  for (const segment of path) {
+    if (current === undefined) {
+      return undefined;
+    }
+    current = stepSchema(current, segment);
+  }
+  return current;
+}
+
+function acceptedKeysAtPath(root: z.ZodType, path: PropertyKey[]): string[] | undefined {
+  const resolved = schemaAtPath(root, path);
+  if (resolved === undefined) {
+    return undefined;
+  }
+  const current = unwrapSchema(resolved);
+  if (current instanceof z.ZodObject) {
+    return Object.keys(current.shape);
+  }
+  if (current instanceof z.ZodUnion) {
+    const keys: string[] = [];
+    for (const option of current.options as readonly z.ZodType[]) {
+      const unwrapped = unwrapSchema(option);
+      if (unwrapped instanceof z.ZodObject) {
+        for (const key of Object.keys(unwrapped.shape)) {
+          if (!keys.includes(key)) {
+            keys.push(key);
+          }
+        }
+      }
+    }
+    return keys.length > 0 ? keys : undefined;
+  }
+  return undefined;
+}
+
+function formatZodError(label: string, error: z.ZodError, schema: z.ZodType): ConfigError {
+  const details: string[] = [];
+  for (const issue of flattenZodIssues(error.issues)) {
+    if (issue.code === "unrecognized_keys" && issue.keys !== undefined && issue.keys.length > 0) {
+      const accepted = acceptedKeysAtPath(schema, issue.path) ?? [];
+      const acceptedText = accepted.length > 0 ? accepted.join(", ") : "(none)";
+      for (const key of issue.keys) {
+        const path = [...issue.path, key].map(String).join(".");
+        details.push(
+          `${path.length > 0 ? path : "(root)"}: unrecognized key; accepted keys: ${acceptedText}`,
+        );
+      }
+      continue;
+    }
+    const path = issue.path.length > 0 ? issue.path.map(String).join(".") : "(root)";
+    details.push(`${path}: ${issue.message}`);
+  }
+  return new ConfigError(`Invalid ${label}: ${details.slice(0, 8).join("; ")}`);
 }
 
 function readYamlFile(filePath: string, label: string): unknown {
@@ -439,6 +559,64 @@ function readYamlFile(filePath: string, label: string): unknown {
   }
 }
 
+const EXTENSION_KEY_PREFIXES = ["x-", "_"] as const;
+
+function isExtensionKey(key: string): boolean {
+  return EXTENSION_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+function stripExtensionKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => stripExtensionKeys(entry));
+  }
+  if (!isRecord(value)) {
+    return value;
+  }
+  const stripped: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (isExtensionKey(key)) {
+      continue;
+    }
+    stripped[key] = stripExtensionKeys(nested);
+  }
+  return stripped;
+}
+
+function rejectLegacyQuotaKeyShapes(raw: Record<string, unknown>): void {
+  const aggregator = raw.aggregator;
+  if (isRecord(aggregator)) {
+    const legacyKeys = ["api", "nzb"].filter(
+      (key) => aggregator[key] !== undefined && aggregator[key] !== null,
+    );
+    if (legacyKeys.length > 0) {
+      throw new ConfigError(
+        `Invalid configuration: aggregator: quota defaults belong under 'quotaDefaults' (found ${legacyKeys.map((key) => `'${key}'`).join(", ")} at the aggregator level)`,
+      );
+    }
+  }
+
+  if (!Array.isArray(raw.indexers)) {
+    return;
+  }
+  raw.indexers.forEach((indexer, index) => {
+    if (!isRecord(indexer)) {
+      return;
+    }
+    const hasLegacyUnit = ["api", "nzb"].some((key) => {
+      const value = indexer[key];
+      return isRecord(value) || value === "unlimited";
+    });
+    if (!hasLegacyUnit) {
+      return;
+    }
+    const name = indexer.name;
+    const label = typeof name === "string" && name.trim().length > 0 ? name.trim() : String(index);
+    throw new ConfigError(
+      `Invalid configuration: indexers[${label}]: 'api'/'nzb' must be nested under 'quotas' (e.g. quotas: { api: { limit: 1000, reset: daily, ... } })`,
+    );
+  });
+}
+
 function rejectUnsupportedQuotaLimitForms(raw: unknown): void {
   const inspectUnit = (unit: unknown, path: string): void => {
     if (!isRecord(unit)) {
@@ -446,7 +624,7 @@ function rejectUnsupportedQuotaLimitForms(raw: unknown): void {
     }
     if (unit.limit === "unlimited" || unit.limit === null) {
       throw new ConfigError(
-        `Invalid configuration: ${path} must be an integer >= 1; write \`api: unlimited\` or \`nzb: unlimited\` instead of \`limit: ${JSON.stringify(unit.limit)}\``,
+        `Invalid configuration: ${path} must be an integer >= 1; use \`api: unlimited\` or \`nzb: unlimited\` instead of \`limit: ${JSON.stringify(unit.limit)}\``,
       );
     }
   };
@@ -475,18 +653,13 @@ function loadConfigDocument(raw: unknown): z.infer<typeof ConfigSchema> {
     throw new ConfigError("Invalid configuration: root document must be a mapping");
   }
 
-  rejectUnsupportedQuotaLimitForms(raw);
+  const cleaned = stripExtensionKeys(raw) as Record<string, unknown>;
+  rejectLegacyQuotaKeyShapes(cleaned);
+  rejectUnsupportedQuotaLimitForms(cleaned);
 
-  const normalized = {
-    server: raw.server === undefined ? {} : raw.server,
-    aggregator: raw.aggregator === undefined ? {} : raw.aggregator,
-    logging: raw.logging === undefined ? {} : raw.logging,
-    indexers: raw.indexers === undefined ? [] : raw.indexers,
-  };
-
-  const parsed = ConfigSchema.safeParse(normalized);
+  const parsed = ConfigSchema.safeParse(cleaned);
   if (!parsed.success) {
-    throw formatZodError("configuration", parsed.error);
+    throw formatZodError("configuration", parsed.error, ConfigSchema);
   }
 
   const seenNames = new Set<string>();
@@ -505,16 +678,10 @@ function loadSecretsDocument(raw: unknown): z.infer<typeof SecretsSchema> {
     throw new ConfigError("Invalid secrets: root document must be a mapping");
   }
 
-  const normalized = {
-    auth: raw.auth,
-    grabSecret: raw.grabSecret,
-    redisUrl: raw.redisUrl,
-    indexers: raw.indexers === undefined ? [] : raw.indexers,
-  };
-
-  const parsed = SecretsSchema.safeParse(normalized);
+  const cleaned = stripExtensionKeys(raw) as Record<string, unknown>;
+  const parsed = SecretsSchema.safeParse(cleaned);
   if (!parsed.success) {
-    throw formatZodError("secrets", parsed.error);
+    throw formatZodError("secrets", parsed.error, SecretsSchema);
   }
 
   const secrets = parsed.data;

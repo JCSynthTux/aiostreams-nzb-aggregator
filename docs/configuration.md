@@ -9,7 +9,7 @@ Both files are mandatory and loaded once at startup; **there is no hot reload** 
 
 Real `config.yaml`/`secrets.yaml` files and the `/config/`, `/secrets/` directories are git-ignored; only `*.example.yaml` files are tracked. Never commit real secrets.
 
-Unknown keys in either file are ignored (they do not fail validation), so typos in optional keys may pass silently — double-check field names.
+Unknown keys are rejected at startup with an error naming the JSON path, the unexpected key, and the accepted keys for that object, so a typo or misplaced setting can no longer silently disable a feature (for example, quota keys must be under `indexers[].quotas`). Keys prefixed `x-` or `_` are ignored recursively at any level and can be used for YAML anchors/comments or editor extensions; no other extra keys are accepted. Secrets errors name key names only and never echo values.
 
 ## Environment variables
 
@@ -318,6 +318,8 @@ The process logs `startup failed` and exits with code 1 **before binding any por
 
 - `CONFIG_PATH` or `SECRETS_PATH` is unreadable or contains invalid YAML.
 - Either root document is not a mapping or fails schema validation (wrong types, out-of-range values, invalid URLs, invalid `publicBaseUrl`/proxy URLs, invalid `apiPath`, invalid `grabHosts` hostname, empty `catMap` keys/values).
+- An unknown key appears at any level of `config.yaml` or `secrets.yaml` (typos, misplaced settings): the error names the path, the unexpected key, and the accepted keys for that object. Only keys prefixed `x-` or `_` are ignored (stripped recursively before validation).
+- Legacy quota key shapes are rejected with a targeted hint: `indexers[].api` / `indexers[].nzb` must be nested under `quotas`, `aggregator.api` / `aggregator.nzb` belong under `aggregator.quotaDefaults`, and `limit: "unlimited"` / `limit: null` must use `api: unlimited` / `nzb: unlimited`.
 - Duplicate or blank indexer `name` in config, or duplicate/blank indexer `name` in secrets (`indexers[].name`).
 - A configured enabled indexer has no matching non-empty `apiKey` in secrets.
 - `auth.apiKeys` is empty or contains a blank key.

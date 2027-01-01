@@ -9,6 +9,10 @@
 # Container default:     /config/config.yaml   (set by the image)
 #
 # Changes to this file are only picked up after a restart.
+#
+# Unknown keys are rejected at startup with an error naming the path, the
+# unexpected key, and the accepted keys. Keys prefixed `x-` or `_` are
+# ignored at any level and can be used for comments, anchors, or extensions.
 
 server:
   # HTTP listen port. Overridden by the PORT environment variable when set.

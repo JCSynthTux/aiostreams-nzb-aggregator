@@ -1320,3 +1320,294 @@ test("unknown quota forms are rejected with clear messages", () => {
     );
   }
 });
+
+const SENTINEL_VALUE = "value-that-must-not-be-echoed";
+
+test("unknown keys at every config and secrets level fail with path, key, and accepted keys", () => {
+  const cases: Array<{
+    label: string;
+    config: unknown;
+    secrets?: unknown;
+    path: string;
+    accepted: string;
+  }> = [
+    {
+      label: "root config",
+      config: { ...baseConfig(), bogusRoot: SENTINEL_VALUE },
+      path: "bogusRoot",
+      accepted: "server, aggregator, logging, indexers",
+    },
+    {
+      label: "server",
+      config: baseConfig({ server: { bogusServer: SENTINEL_VALUE } }),
+      path: "server.bogusServer",
+      accepted: "port, publicBaseUrl, name",
+    },
+    {
+      label: "aggregator",
+      config: baseConfig({ aggregator: { bogusAggregator: SENTINEL_VALUE } }),
+      path: "aggregator.bogusAggregator",
+      accepted:
+        "searchTimeoutMs, maxResults, maxUpstreamPages, pagingBudgetMs, grabLinkTtlHours, upstreamUserAgent, proxyUrl, dedupAcrossIndexers, languageInference, titleNormalisation, quotaDefaults",
+    },
+    {
+      label: "aggregator.languageInference",
+      config: baseConfig({
+        aggregator: { languageInference: { bogusLanguage: SENTINEL_VALUE } },
+      }),
+      path: "aggregator.languageInference.bogusLanguage",
+      accepted: "enabled, minConfidence",
+    },
+    {
+      label: "aggregator.titleNormalisation",
+      config: baseConfig({
+        aggregator: { titleNormalisation: { bogusTitle: SENTINEL_VALUE } },
+      }),
+      path: "aggregator.titleNormalisation.bogusTitle",
+      accepted: "enabled",
+    },
+    {
+      label: "aggregator.quotaDefaults",
+      config: baseConfig({ aggregator: { quotaDefaults: { bogusDefaults: SENTINEL_VALUE } } }),
+      path: "aggregator.quotaDefaults.bogusDefaults",
+      accepted: "api, nzb",
+    },
+    {
+      label: "aggregator.quotaDefaults.api",
+      config: baseConfig({
+        aggregator: { quotaDefaults: { api: { limit: 5, bogusDefaultField: SENTINEL_VALUE } } },
+      }),
+      path: "aggregator.quotaDefaults.api.bogusDefaultField",
+      accepted: "limit, reset, resetTime, timezone",
+    },
+    {
+      label: "logging",
+      config: baseConfig({ logging: { bogusLogging: SENTINEL_VALUE } }),
+      path: "logging.bogusLogging",
+      accepted: "level, logTitles",
+    },
+    {
+      label: "indexer",
+      config: baseConfig({
+        indexers: [{ name: "alpha", url: "https://alpha.example", bogusIndexer: SENTINEL_VALUE }],
+      }),
+      path: "indexers.0.bogusIndexer",
+      accepted:
+        "name, url, apiPath, enabled, timeoutMs, userAgent, proxyUrl, priority, catMode, catMap, grabHosts, maxUpstreamLimit, quotas",
+    },
+    {
+      label: "indexer quotas",
+      config: baseConfig({
+        indexers: [
+          { name: "alpha", url: "https://alpha.example", quotas: { bogusQuota: SENTINEL_VALUE } },
+        ],
+      }),
+      path: "indexers.0.quotas.bogusQuota",
+      accepted: "api, nzb",
+    },
+    {
+      label: "indexer quotas.api",
+      config: baseConfig({
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            quotas: { api: { limit: 5, bogusUnit: SENTINEL_VALUE } },
+          },
+        ],
+      }),
+      path: "indexers.0.quotas.api.bogusUnit",
+      accepted: "limit, reset, resetTime, timezone",
+    },
+    {
+      label: "root secrets",
+      config: baseConfig(),
+      secrets: baseSecrets({ redisUrl: REDIS_URL, bogusSecretRoot: SENTINEL_VALUE }),
+      path: "bogusSecretRoot",
+      accepted: "auth, grabSecret, redisUrl, indexers",
+    },
+    {
+      label: "auth secrets",
+      config: baseConfig(),
+      secrets: baseSecrets({
+        redisUrl: REDIS_URL,
+        auth: { apiKeys: [CLIENT_KEY], bogusAuth: SENTINEL_VALUE },
+      }),
+      path: "auth.bogusAuth",
+      accepted: "apiKeys",
+    },
+    {
+      label: "secrets indexer entry",
+      config: baseConfig(),
+      secrets: baseSecrets({
+        redisUrl: REDIS_URL,
+        indexers: [{ name: "alpha", apiKey: UPSTREAM_KEY, bogusSecretEntry: SENTINEL_VALUE }],
+      }),
+      path: "indexers.0.bogusSecretEntry",
+      accepted: "name, apiKey",
+    },
+  ];
+
+  for (const testCase of cases) {
+    withFixture(
+      {
+        config: testCase.config,
+        secrets: testCase.secrets ?? baseSecrets({ redisUrl: REDIS_URL }),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY, REDIS_URL, "redis-secret", SENTINEL_VALUE],
+        );
+        expect(error.message).toContain(`${testCase.path}: unrecognized key`);
+        expect(error.message).toContain(`accepted keys: ${testCase.accepted}`);
+      },
+    );
+  }
+});
+
+test("legacy indexer-level api/nzb quota keys get a targeted migration hint", () => {
+  const cases = [
+    { name: "miatrix", key: "api", value: { limit: 1000, reset: "daily", resetTime: "00:00" } },
+    { name: "ninjacentral", key: "nzb", value: { limit: 500 } },
+  ];
+  for (const testCase of cases) {
+    withFixture(
+      {
+        config: baseConfig({
+          indexers: [
+            {
+              name: testCase.name,
+              url: "https://nzb.example.net",
+              [testCase.key]: testCase.value,
+            },
+          ],
+        }),
+        secrets: baseSecrets({ redisUrl: REDIS_URL }),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY, REDIS_URL],
+        );
+        expect(error.message).toContain(
+          `indexers[${testCase.name}]: 'api'/'nzb' must be nested under 'quotas' (e.g. quotas: { api: { limit: 1000, reset: daily, ... } })`,
+        );
+      },
+    );
+  }
+});
+
+test("legacy aggregator-level api/nzb quota keys get a targeted migration hint", () => {
+  const aggregators = [
+    { api: { limit: 1000 } },
+    { nzb: { limit: 500 } },
+    { api: { limit: 1000 }, nzb: { limit: 500 } },
+  ];
+  for (const aggregator of aggregators) {
+    withFixture(
+      { config: baseConfig({ aggregator }), secrets: baseSecrets({ redisUrl: REDIS_URL }) },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY, REDIS_URL],
+        );
+        expect(error.message).toContain("aggregator: quota defaults belong under 'quotaDefaults'");
+      },
+    );
+  }
+});
+
+test("limit: unlimited and limit: null are rejected with the api: unlimited hint", () => {
+  for (const limit of ["unlimited", null]) {
+    withFixture(
+      {
+        config: baseConfig({
+          indexers: [
+            {
+              name: "alpha",
+              url: "https://alpha.example",
+              quotas: { api: { limit, reset: "daily", resetTime: "00:00" } },
+            },
+          ],
+        }),
+        secrets: baseSecrets({ redisUrl: REDIS_URL }),
+      },
+      (env) => {
+        const error = expectConfigError(
+          () => loadRuntimeConfig(env),
+          [CLIENT_KEY, GRAB_SECRET, UPSTREAM_KEY, REDIS_URL],
+        );
+        expect(error.message).toContain(
+          `use \`api: unlimited\` or \`nzb: unlimited\` instead of \`limit: ${JSON.stringify(limit)}\``,
+        );
+      },
+    );
+  }
+});
+
+test("x- and _ prefixed keys are ignored recursively in config and secrets", () => {
+  const config = withFixture(
+    {
+      config: {
+        "x-root": { anything: true },
+        _rootNote: "hello",
+        server: { port: 8080, "x-server": "ignored", _note: "ignored" },
+        aggregator: {
+          maxResults: 500,
+          "x-aggregator": [1, 2, 3],
+          _note: { nested: true },
+          languageInference: { enabled: true, "x-language": "ignored", _n: 1 },
+          titleNormalisation: { enabled: true, "x-title": "ignored" },
+          quotaDefaults: {
+            "x-defaults": "ignored",
+            api: { resetTime: "04:30", _unit: "ignored", "x-unit": 1 },
+          },
+        },
+        logging: { level: "debug", "x-logging": true, _log: "ignored" },
+        indexers: [
+          {
+            name: "alpha",
+            url: "https://alpha.example",
+            "x-indexer": { deep: [1, { x: 2 }] },
+            _indexerNote: "ignored",
+            quotas: {
+              api: {
+                limit: 10,
+                reset: "daily",
+                resetTime: "00:00",
+                "x-quota": "ignored",
+                _q: 1,
+              },
+              "x-quotas": true,
+              _qn: 0,
+            },
+          },
+        ],
+      },
+      secrets: {
+        "x-secrets": "ignored",
+        _note: "ignored",
+        auth: { apiKeys: [CLIENT_KEY], "x-auth": "ignored", _a: 1 },
+        grabSecret: GRAB_SECRET,
+        redisUrl: REDIS_URL,
+        indexers: [{ name: "alpha", apiKey: UPSTREAM_KEY, "x-entry": "ignored", _e: 1 }],
+      },
+    },
+    (env) => loadRuntimeConfig(env),
+  );
+  expect(config.server.port).toBe(8080);
+  expect(config.aggregator.maxResults).toBe(500);
+  expect(config.aggregator.languageInference).toEqual({ enabled: true, minConfidence: "high" });
+  expect(config.aggregator.titleNormalisation).toEqual({ enabled: true });
+  expect(config.logLevel).toBe("debug");
+  expect(config.indexers[0].quotas?.api).toEqual({
+    limit: 10,
+    reset: "daily",
+    resetTime: "00:00",
+    timezone: "UTC",
+  });
+  expect(config.auth.apiKeys).toEqual([CLIENT_KEY]);
+  expect(config.grabSecret).toBe(GRAB_SECRET);
+  expect(config.redisUrl).toBe(REDIS_URL);
+});
