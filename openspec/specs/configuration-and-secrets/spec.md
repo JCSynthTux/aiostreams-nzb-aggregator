@@ -287,7 +287,7 @@ The config file SHALL support `aggregator.maxUpstreamPages` (integer 1–3, defa
 - **AND** the error names the invalid `aggregator.maxUpstreamPages` or `aggregator.pagingBudgetMs` field without exposing secrets
 
 ### Requirement: Quota configuration and Redis secret
-Config SHALL support optional `aggregator.quotaDefaults` and `indexers[].quotas` with units `api` and `nzb`, each accepting `limit` (integer ≥ 1), `reset` (`daily`), `resetTime` (`HH:MM`), and `timezone` (IANA, default `UTC`). Secrets SHALL support optional `redisUrl` (`redis://` or `rediss://`), required when any enabled indexer has quotas and never logged or exposed. Invalid values fail startup.
+Config SHALL support optional `aggregator.quotaDefaults` and `indexers[].quotas` with units `api` and `nzb`, each accepting `limit` (integer ≥ 1), `reset` (`daily`), `resetTime` (`HH:MM`), and `timezone` (IANA, default `UTC`). Config SHALL also accept `aggregator.quotaStoreTimeoutMs`, a positive integer defaulting to 500. Secrets SHALL support optional `redisUrl` (`redis://` or `rediss://`), required when any enabled indexer has quotas and never logged or exposed. Invalid values fail startup.
 
 #### Scenario: Quota defaults fill missing indexer fields
 - **GIVEN** `aggregator.quotaDefaults.api` sets `limit: 1000`, `reset: daily`, `resetTime: "00:00"`, `timezone: "UTC"` and indexer `alpha` sets `quotas.api.resetTime: "04:30"` and `quotas.api.timezone: "Africa/Johannesburg"`
@@ -310,6 +310,22 @@ Config SHALL support optional `aggregator.quotaDefaults` and `indexers[].quotas`
 - **GIVEN** config indexer `alpha` has `enabled: false` and `quotas.api`, and secrets omit `redisUrl`
 - **WHEN** configuration is loaded
 - **THEN** startup succeeds with the resolved quota attached to the disabled indexer and no Redis requirement
+
+#### Scenario: Quota store timeout defaults to 500 milliseconds
+- **GIVEN** a valid config that omits `aggregator.quotaStoreTimeoutMs`
+- **WHEN** configuration is loaded
+- **THEN** the resolved quota store timeout is 500
+
+#### Scenario: Quota store timeout is configurable
+- **GIVEN** a valid config with `aggregator.quotaStoreTimeoutMs: 2000`
+- **WHEN** configuration is loaded
+- **THEN** the resolved quota store timeout is 2000
+
+#### Scenario: Invalid quota store timeout rejected
+- **GIVEN** a config with `aggregator.quotaStoreTimeoutMs` of 0, a negative value, or a non-integer
+- **WHEN** the service tries to start
+- **THEN** startup fails with a non-zero exit code naming `aggregator.quotaStoreTimeoutMs`
+- **AND** the error contains no secret values
 
 ### Requirement: Title normalisation configuration
 The config file SHALL support `aggregator.titleNormalisation.enabled` as a strict boolean defaulting to `false`. Omitted `aggregator.titleNormalisation` or an empty mapping MUST use the default. Invalid types MUST be rejected at startup with an error naming the offending `aggregator.titleNormalisation` field without exposing secrets.
