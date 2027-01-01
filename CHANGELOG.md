@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.13.0] - 2027-01-01
+
+### Added
+
+- **easynews:** complete EasyNews grab path, request pacing and provider metrics ([3a9c22a](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/3a9c22a5cb4e2b7a7b62c59b8c4df6e15d4b2514))
+- **easynews:** add provider seam and EasyNews upstream provider ([407e810](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/407e810be1f34d00dccb2171ce320f963c306eff))
+- **config:** add provider-conditional indexer and secret configuration ([d6e05bb](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/d6e05bb29334160bd885c07ab91a219e88dd49d1))
+
+### Other
+
+<details>
+<summary>Other changes</summary>
+
+- **easynews:** document EasyNews bridge integration ([a9814db](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/a9814dbef206b84c5ccf4f930693276a9df3d238))
+
+</details>
+
 ## [0.12.1] - 2027-01-01
 
 ### Fixed
