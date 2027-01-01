@@ -76,6 +76,15 @@ export interface GrabUrlBuilderInput {
 
 export type GrabUrlBuilder = (input: GrabUrlBuilderInput) => string | null | undefined;
 
+export interface ReferenceGrabUrlBuilderInput {
+  indexer: ResolvedIndexer;
+  reference: string;
+}
+
+export type ReferenceGrabUrlBuilder = (
+  input: ReferenceGrabUrlBuilderInput,
+) => string | null | undefined;
+
 export interface LanguageInferenceMapOptions {
   enabled: boolean;
   minConfidence: LanguageInferenceMinConfidence;
@@ -89,7 +98,14 @@ export interface TitleNormalisationMapOptions {
 
 export interface MapItemOptions {
   indexer: ResolvedIndexer;
-  grabUrlBuilder: GrabUrlBuilder;
+  grabUrlBuilder?: GrabUrlBuilder;
+  /** Builder used when the item carries a provider-owned download reference. */
+  referenceGrabUrlBuilder?: ReferenceGrabUrlBuilder;
+  /**
+   * Provider-owned download reference. When present the item is not subject to
+   * upstream enclosure URL validation or the enclosure origin check.
+   */
+  downloadReference?: string;
   languageInference?: LanguageInferenceMapOptions;
   titleNormalisation?: TitleNormalisationMapOptions;
 }
@@ -623,7 +639,13 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 export type MapItemDropReason =
-  "missing_enclosure" | "malformed_enclosure" | "scheme" | "host" | "signing" | "url_too_long";
+  | "missing_enclosure"
+  | "malformed_enclosure"
+  | "scheme"
+  | "host"
+  | "reference"
+  | "signing"
+  | "url_too_long";
 
 export interface MapItemOutcome {
   item: MappedItem | null;
@@ -672,54 +694,79 @@ export function withInferredLanguageAttrs(
 }
 
 export function mapItemWithOutcome(parsed: ParsedItem, options: MapItemOptions): MapItemOutcome {
-  const { indexer, grabUrlBuilder } = options;
-  const rawEnclosureUrl = parsed.enclosure?.url;
-  if (rawEnclosureUrl === undefined || rawEnclosureUrl.trim().length === 0) {
-    return { item: null, dropReason: "missing_enclosure" };
-  }
-  const candidateEnclosureUrl = rawEnclosureUrl.trim();
-  if (/\s/u.test(candidateEnclosureUrl)) {
-    return { item: null, dropReason: "malformed_enclosure" };
-  }
-  for (const character of candidateEnclosureUrl) {
-    const codePoint = character.codePointAt(0);
-    if (codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f)) {
+  const { indexer, grabUrlBuilder, referenceGrabUrlBuilder, downloadReference } = options;
+  let cleanedUrl: string;
+  let signedUrl: string | null | undefined;
+  if (downloadReference !== undefined) {
+    if (downloadReference.trim().length === 0) {
+      return { item: null, dropReason: "reference" };
+    }
+    if (referenceGrabUrlBuilder === undefined) {
+      return { item: null, dropReason: "signing" };
+    }
+    try {
+      signedUrl = referenceGrabUrlBuilder({ indexer, reference: downloadReference });
+    } catch {
+      return { item: null, dropReason: "signing" };
+    }
+    if (typeof signedUrl !== "string" || signedUrl.length === 0) {
+      return { item: null, dropReason: "signing" };
+    }
+    if (signedUrl.length > 2048) {
+      return { item: null, dropReason: "url_too_long" };
+    }
+    cleanedUrl = downloadReference;
+  } else {
+    const rawEnclosureUrl = parsed.enclosure?.url;
+    if (rawEnclosureUrl === undefined || rawEnclosureUrl.trim().length === 0) {
+      return { item: null, dropReason: "missing_enclosure" };
+    }
+    const candidateEnclosureUrl = rawEnclosureUrl.trim();
+    if (/\s/u.test(candidateEnclosureUrl)) {
       return { item: null, dropReason: "malformed_enclosure" };
     }
-  }
+    for (const character of candidateEnclosureUrl) {
+      const codePoint = character.codePointAt(0);
+      if (codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f)) {
+        return { item: null, dropReason: "malformed_enclosure" };
+      }
+    }
 
-  let resolved: URL;
-  try {
-    resolved = new URL(candidateEnclosureUrl, `${indexer.url}/`);
-  } catch {
-    return { item: null, dropReason: "malformed_enclosure" };
-  }
-  if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
-    return { item: null, dropReason: "scheme", enclosureHost: resolved.hostname.toLowerCase() };
-  }
-  const configuredOrigin = new URL(indexer.url);
-  if (!isTrustedUpstreamUrl(resolved, configuredOrigin, indexer.grabHosts ?? [])) {
-    return { item: null, dropReason: "host", enclosureHost: resolved.hostname.toLowerCase() };
-  }
+    let resolved: URL;
+    try {
+      resolved = new URL(candidateEnclosureUrl, `${indexer.url}/`);
+    } catch {
+      return { item: null, dropReason: "malformed_enclosure" };
+    }
+    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+      return { item: null, dropReason: "scheme", enclosureHost: resolved.hostname.toLowerCase() };
+    }
+    const configuredOrigin = new URL(indexer.url);
+    if (!isTrustedUpstreamUrl(resolved, configuredOrigin, indexer.grabHosts ?? [])) {
+      return { item: null, dropReason: "host", enclosureHost: resolved.hostname.toLowerCase() };
+    }
 
-  const cleaned = new URL(resolved.href);
-  cleaned.searchParams.delete("apikey");
-  cleaned.username = "";
-  cleaned.password = "";
-  cleaned.hash = "";
-  const cleanedUrl = cleaned.href;
+    const cleaned = new URL(resolved.href);
+    cleaned.searchParams.delete("apikey");
+    cleaned.username = "";
+    cleaned.password = "";
+    cleaned.hash = "";
+    cleanedUrl = cleaned.href;
 
-  let signedUrl: string | null | undefined;
-  try {
-    signedUrl = grabUrlBuilder({ indexer, url: cleanedUrl });
-  } catch {
-    return { item: null, dropReason: "signing" };
-  }
-  if (typeof signedUrl !== "string" || signedUrl.length === 0) {
-    return { item: null, dropReason: "signing" };
-  }
-  if (signedUrl.length > 2048) {
-    return { item: null, dropReason: "url_too_long" };
+    if (grabUrlBuilder === undefined) {
+      return { item: null, dropReason: "signing" };
+    }
+    try {
+      signedUrl = grabUrlBuilder({ indexer, url: cleanedUrl });
+    } catch {
+      return { item: null, dropReason: "signing" };
+    }
+    if (typeof signedUrl !== "string" || signedUrl.length === 0) {
+      return { item: null, dropReason: "signing" };
+    }
+    if (signedUrl.length > 2048) {
+      return { item: null, dropReason: "url_too_long" };
+    }
   }
 
   const baseAttrs = (parsed.attrs ?? [])

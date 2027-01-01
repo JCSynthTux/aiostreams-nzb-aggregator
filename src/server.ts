@@ -176,6 +176,7 @@ export function createRuntimeDeps(
     logger,
     upstream,
     quotas,
+    providers,
     now: options.now,
   });
   const authenticator = createAuthenticator(config.auth.apiKeys);

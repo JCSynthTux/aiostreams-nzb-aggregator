@@ -15,6 +15,7 @@ import {
   createRegistry,
   type MetricsRegistry,
 } from "./metrics";
+import type { ProviderGrabRequest, ProviderOverrides, UpstreamProvider } from "./provider";
 import { createQuotaManager, type QuotaTarget } from "./quota";
 import { createMemoryQuotaStore } from "./quota-store";
 import { createUpstreamClient, type UpstreamClient, UpstreamError } from "./upstream-client";
@@ -90,7 +91,10 @@ interface Harness {
   config: RuntimeConfig;
 }
 
-function createHarness(config: RuntimeConfig, options: { now?: () => number } = {}): Harness {
+function createHarness(
+  config: RuntimeConfig,
+  options: { now?: () => number; providers?: ProviderOverrides } = {},
+): Harness {
   let buffer = "";
   const sink: WritableSink = {
     write(chunk: string) {
@@ -108,9 +112,34 @@ function createHarness(config: RuntimeConfig, options: { now?: () => number } = 
     logger,
     upstream,
     now: options.now,
+    ...(options.providers !== undefined ? { providers: options.providers } : {}),
   };
   const service = createGrabService(deps);
   return { service, registry, metrics, upstream, logger, rawLogs: () => buffer, config };
+}
+
+function streamOfText(text: string): ReadableStream<Uint8Array> {
+  return new Blob([text]).stream();
+}
+
+function fakeProvider(
+  indexer: ResolvedIndexer,
+  calls: ProviderGrabRequest[],
+  result: Awaited<ReturnType<UpstreamProvider["grab"]>>,
+): UpstreamProvider {
+  return {
+    indexer,
+    supportsCategories: false,
+    usesNewznabQueryParameters: false,
+    achievableDepth: () => 0,
+    async search() {
+      return { items: [], status: "success", fetchedPages: 0 };
+    },
+    async grab(request) {
+      calls.push(request);
+      return result;
+    },
+  };
 }
 
 async function readBodyBytes(body: ReadableStream<Uint8Array>): Promise<Uint8Array> {
@@ -154,8 +183,11 @@ test("grab token round-trips across instances sharing grabSecret without stored 
   const verified = second.service.verifyToken(token);
   expect(verified).not.toBeInstanceOf(GrabTokenError);
   if (!(verified instanceof GrabTokenError)) {
+    expect(verified.kind).toBe("url");
     expect(verified.indexer.name).toBe("alpha");
-    expect(verified.url.href).toBe("https://alpha.example/nzb/1?i=123&r=abc");
+    if (verified.kind === "url") {
+      expect(verified.url.href).toBe("https://alpha.example/nzb/1?i=123&r=abc");
+    }
   }
 });
 
@@ -182,6 +214,7 @@ test("token payload contains indexer, url, exp and no upstream key or userinfo",
     unknown
   >;
   expect(Object.keys(payload).sort()).toEqual(["exp", "indexer", "url"]);
+  expect(payload).not.toHaveProperty("ref");
   expect(payload.indexer).toBe("alpha");
   expect(payload.exp).toBe(Math.floor(nowMs / 1000) + 2 * 3600);
   const payloadUrl = String(payload.url);
@@ -374,7 +407,10 @@ test("grabHosts allows signing, verifying, and fetching grab targets on configur
     const verified = harness.service.verifyToken(token);
     expect(verified).not.toBeInstanceOf(GrabTokenError);
     if (!(verified instanceof GrabTokenError)) {
-      expect(verified.url.hostname).toBe("localhost");
+      expect(verified.kind).toBe("url");
+      if (verified.kind === "url") {
+        expect(verified.url.hostname).toBe("localhost");
+      }
     }
     const result = await harness.service.handleGrab(token);
     expect(result.ok).toBe(true);
@@ -1465,4 +1501,165 @@ test("in-band grab quota error on an unlimited nzb unit is honoured with configu
   } finally {
     await server.stop(true);
   }
+});
+
+test("provider reference token carries ref and no url, round-trips statelessly, and stays bounded", () => {
+  const nowMs = 1_700_000_000_000;
+  const indexer = makeIndexer("https://members.easynews.com", {
+    name: "beta",
+    provider: "easynews",
+    apiKey: "",
+    username: "easy-user-secret",
+    password: "easy-pass-secret",
+  });
+  const config = makeConfig(indexer, {
+    aggregator: {
+      ...makeConfig(indexer).aggregator,
+      grabLinkTtlHours: 2,
+    },
+  });
+  const first = createHarness(config, { now: () => nowMs });
+  const second = createHarness(config, { now: () => nowMs });
+  const reference = "v1.fakehash.aGVsbG8.bWt2.c2ln";
+  const token = first.service.signReference({ indexer, reference });
+
+  expect(token.length).toBeLessThanOrEqual(2048);
+  expect(token).toMatch(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u);
+  const [payloadPart] = token.split(".");
+  const payload = JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8")) as Record<
+    string,
+    unknown
+  >;
+  expect(Object.keys(payload).sort()).toEqual(["exp", "indexer", "ref"]);
+  expect(payload).not.toHaveProperty("url");
+  expect(payload.indexer).toBe("beta");
+  expect(payload.ref).toBe(reference);
+  expect(payload.exp).toBe(Math.floor(nowMs / 1000) + 2 * 3600);
+  const serializedPayload = JSON.stringify(payload);
+  expect(serializedPayload).not.toContain("easy-user-secret");
+  expect(serializedPayload).not.toContain("easy-pass-secret");
+  expect(token).not.toContain("easy-user-secret");
+  expect(token).not.toContain("easy-pass-secret");
+
+  const verified = second.service.verifyToken(token);
+  expect(verified).not.toBeInstanceOf(GrabTokenError);
+  if (!(verified instanceof GrabTokenError)) {
+    expect(verified.kind).toBe("reference");
+    if (verified.kind === "reference") {
+      expect(verified.indexer.name).toBe("beta");
+      expect(verified.reference).toBe(reference);
+    }
+  }
+  expect(() => first.service.signReference({ indexer, reference: "x".repeat(3000) })).toThrow(
+    GrabTokenError,
+  );
+});
+
+test("provider reference token for disabled or unknown indexer is rejected without a provider call", async () => {
+  const enabledIndexer = makeIndexer("https://members.easynews.com", {
+    name: "beta",
+    provider: "easynews",
+    apiKey: "",
+    username: "u",
+    password: "p",
+  });
+  const disabledIndexer: ResolvedIndexer = { ...enabledIndexer, enabled: false };
+  const calls: ProviderGrabRequest[] = [];
+  const provider = fakeProvider(enabledIndexer, calls, {
+    ok: true,
+    status: 200,
+    headers: {
+      "Content-Type": "application/x-nzb",
+      "Content-Disposition": 'attachment; filename="should-not-arrive.nzb"',
+    },
+    body: streamOfText("SHOULD-NOT-ARRIVE"),
+  });
+  const signer = createHarness(makeConfig(enabledIndexer));
+  const token = signer.service.signReference({ indexer: enabledIndexer, reference: "v1.ref" });
+  const verifier = createHarness(makeConfig(disabledIndexer), {
+    providers: new Map([["beta", provider]]),
+  });
+
+  const disabledResult = await verifier.service.handleGrab(token);
+  expect(disabledResult.ok).toBe(false);
+  if (!disabledResult.ok) {
+    expect(disabledResult.status).toBe(400);
+    expect(disabledResult.errorXml).toContain('<error code="900"');
+  }
+  expect(calls).toHaveLength(0);
+
+  const unknownToken = manualToken(GRAB_SECRET, {
+    indexer: "unknown",
+    ref: "v1.ref",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  });
+  const unknownResult = await verifier.service.handleGrab(unknownToken);
+  expect(unknownResult.ok).toBe(false);
+  if (!unknownResult.ok) {
+    expect(unknownResult.status).toBe(400);
+    expect(unknownResult.errorXml).toContain('<error code="900"');
+  }
+  expect(calls).toHaveLength(0);
+});
+
+test("provider grab dispatches the decoded reference to the resolved provider and streams its bytes", async () => {
+  const indexer = makeIndexer("https://members.easynews.com", {
+    name: "beta",
+    provider: "easynews",
+    apiKey: "",
+    username: "u",
+    password: "p",
+  });
+  const calls: ProviderGrabRequest[] = [];
+  const provider = fakeProvider(indexer, calls, {
+    ok: true,
+    status: 200,
+    headers: {
+      "Content-Type": "application/x-nzb",
+      "Content-Disposition": 'attachment; filename="provider.nzb"',
+    },
+    body: streamOfText("PROVIDER-NZB"),
+  });
+  const harness = createHarness(makeConfig(indexer), {
+    providers: new Map([["beta", provider]]),
+  });
+  const token = harness.service.signReference({ indexer, reference: "v1.ref.payload" });
+
+  const result = await harness.service.handleGrab(token);
+  expect(result.ok).toBe(true);
+  if (result.ok) {
+    expect(result.status).toBe(200);
+    expect(result.headers["Content-Type"]).toBe("application/x-nzb");
+    expect(result.headers["Content-Disposition"]).toBe('attachment; filename="provider.nzb"');
+    expect(await readBodyText(result.body)).toBe("PROVIDER-NZB");
+  }
+  expect(calls).toHaveLength(1);
+  expect(calls[0].reference).toBe("v1.ref.payload");
+  expect(calls[0].token).toBeUndefined();
+});
+
+test("grab dispatches URL targets to the resolved provider with the signed token", async () => {
+  const indexer = makeIndexer("https://alpha.example");
+  const calls: ProviderGrabRequest[] = [];
+  const provider = fakeProvider(indexer, calls, {
+    ok: true,
+    status: 200,
+    headers: {
+      "Content-Type": "application/x-nzb",
+      "Content-Disposition": 'attachment; filename="url.nzb"',
+    },
+    body: streamOfText("URL-NZB"),
+  });
+  const harness = createHarness(makeConfig(indexer), {
+    providers: new Map([["alpha", provider]]),
+  });
+  const token = harness.service.signTarget({ indexer, url: "https://alpha.example/nzb/1" });
+
+  const result = await harness.service.handleGrab(token);
+  expect(result.ok).toBe(true);
+  if (result.ok) {
+    expect(await readBodyText(result.body)).toBe("URL-NZB");
+  }
+  expect(calls).toHaveLength(1);
+  expect(calls[0].token).toBe(token);
 });

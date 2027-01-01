@@ -44,6 +44,18 @@ Because all buckets of a never-observed histogram are 0 (or rate to 0 in a quiet
 
 Not counted as errors: valid RSS with zero items (success, zero results), and items dropped only because their enclosure host is not the indexer origin or in `grabHosts` (logged as `droppedItems` warnings instead).
 
+### EasyNews provider metrics
+
+Two provider-scoped families are registered and pre-registered at 0 for every configured indexer (enabled or disabled):
+
+| Metric                                   | Type    | Labels    | Meaning                                                                                                                                                                                                     |
+| ---------------------------------------- | ------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aggregator_easynews_rows_dropped_total` | counter | `indexer` | EasyNews rows dropped as unusable while reading or mapping a page for this indexer (excluding rows with a rejected download reference); watch it when an EasyNews indexer returns fewer rows than expected. |
+| `aggregator_easynews_stopped`            | gauge   | `indexer` | 1 when the EasyNews provider has stopped querying EasyNews for this indexer after repeated authentication or allowance failures; 0 otherwise.                                                               |
+
+- `aggregator_easynews_rows_dropped_total` counts EasyNews result rows that arrived but were rejected: missing or unparseable identifier, extension, subject, or signature; or a season/episode mismatch. Rows whose download reference is rejected are also dropped but do not increment this counter; they are logged as `upstream search items dropped` with `indexer`, `droppedItems`, and `firstEnclosureHost`. Look at its rate when an EasyNews indexer returns fewer results than the EasyNews UI shows, to distinguish a sparse upstream from rows being discarded. Each search that drops counted rows also logs `upstream search items dropped` with `indexer` and `dropped`.
+- `aggregator_easynews_stopped` is 1 after `easynews.maxConsecutiveFailures` consecutive authentication (HTTP 401/403) or allowance (empty search response body) failures; it clears only on process restart. Alert on it to notice a stopped source before users report missing results, and see [`troubleshooting.md`](troubleshooting.md#easynews-provider-stopped).
+
 ## Grafana dashboard
 
 A bundled Grafana 10/11 dashboard for these metrics lives at [`deploy/grafana/dashboards/aiostreams-nzb-aggregator.json`](../deploy/grafana/dashboards/aiostreams-nzb-aggregator.json). It uses a `DS_PROMETHEUS` datasource variable and `instance`/`indexer` filters, and every panel query references only metric families documented above. Panels are grouped under six non-collapsed section rows:
@@ -269,6 +281,12 @@ aggregator_indexer_quota_exhausted == 1
 
 ```promql
 sum by (op) (rate(aggregator_quota_store_errors_total[5m])) > 0
+```
+
+**EasyNews provider stopped (no further queries for that indexer)**
+
+```promql
+aggregator_easynews_stopped == 1
 ```
 
 `aggregator_indexer_errors_total` does not distinguish search from grab failures, and `aggregator_grabs_total` counts only successes; use `grab failed` warn log lines to investigate failing grabs per indexer.

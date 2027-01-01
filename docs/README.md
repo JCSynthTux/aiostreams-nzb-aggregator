@@ -12,6 +12,12 @@ Start with the root [`README.md`](../README.md) for the overview and quick start
 | [`troubleshooting.md`](troubleshooting.md) | Symptom → cause → fix tables from real incidents (404 on caps, `invalid_response`, rejected requests, HTML responses, host drops, AIOStreams proxy 503, empty results, expired grabs, wrong enclosure host, startup exit 1, IP slot limits). |
 | [`api.md`](api.md)                         | HTTP routes, Newznab endpoints and parameters, response shapes, error codes/HTTP statuses (including grab quota error 900), signed `guid` token format and TTL.                                                                              |
 
+## EasyNews provider
+
+- [Native EasyNews provider](configuration.md#native-easynews-provider) — configuration, credentials, behaviour, operational limits, and terms of service.
+- [EasyNews provider metrics](observability.md#easynews-provider-metrics) — dropped-row counter and stopped-state gauge.
+- [EasyNews troubleshooting](troubleshooting.md#easynews-credentials-rejected) — credentials rejected, provider stopped, and configuration mismatch.
+
 ## Diagrams
 
 Archify diagrams (standalone SVG for docs plus interactive HTML with the same name):

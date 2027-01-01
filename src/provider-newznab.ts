@@ -164,12 +164,6 @@ export function buildUpstreamUrl(
   return url;
 }
 
-function buildEnclosureUrl(publicOrigin: string, callerKey: string, token: string): string {
-  const base = publicOrigin.replace(/\/+$/u, "");
-  const encodedToken = encodeURIComponent(token);
-  return `${base}/api?t=get&guid=${encodedToken}&id=${encodedToken}&apikey=${encodeURIComponent(callerKey)}`;
-}
-
 interface BodyReadResult {
   text: string;
   bytes: number;
@@ -450,13 +444,13 @@ export function createNewznabProvider(
       for (const parsedItem of parsed) {
         const outcome = mapItemWithOutcome(parsedItem, {
           indexer,
-          grabUrlBuilder: ({ indexer: targetIndexer, url: targetUrl }) => {
-            const token = grabService.signTarget({
+          grabUrlBuilder: ({ indexer: targetIndexer, url: targetUrl }) =>
+            grabService.buildEnclosureUrl({
               indexer: targetIndexer,
-              url: targetUrl,
-            });
-            return buildEnclosureUrl(ctx.publicOrigin, ctx.callerKey, token);
-          },
+              publicOrigin: ctx.publicOrigin,
+              callerKey: ctx.callerKey,
+              target: { kind: "url", url: targetUrl },
+            }),
           languageInference: {
             enabled: config.aggregator.languageInference.enabled,
             minConfidence: config.aggregator.languageInference.minConfidence,

@@ -1,12 +1,20 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   DEFAULT_CATS,
   EASYNEWS_BASE_URL,
+  loadRuntimeConfig,
   type ResolvedIndexer,
   type RuntimeConfig,
 } from "./config";
-import { decodeEasynewsReference, EASYNEWS_SERVICE_ORIGIN, type EasynewsFetch } from "./easynews";
+import {
+  decodeEasynewsReference,
+  EASYNEWS_SERVICE_ORIGIN,
+  type EasynewsFetch,
+  encodeEasynewsReference,
+} from "./easynews";
 import { createGrabService, GrabTokenError } from "./grab";
 import { createLogger, type WritableSink } from "./logger";
 import { createAggregatorMetrics, createRegistry, type MetricsRegistry } from "./metrics";
@@ -30,6 +38,47 @@ const EASYNEWS_PASSWORD = "easy-pass-secret";
 const SEARCH_FIXTURE = JSON.parse(
   readFileSync(new URL("./fixtures/easynews-search.json", import.meta.url), "utf8"),
 ) as Record<string, unknown>;
+const NZB_FIXTURE_TEXT = readFileSync(
+  new URL("./fixtures/easynews-nzb.xml", import.meta.url),
+  "utf8",
+);
+
+function base64NoPadding(value: string): string {
+  return Buffer.from(value, "utf8").toString("base64").replace(/=+$/u, "");
+}
+
+function makeReference(
+  overrides: Partial<{
+    hash: string;
+    filename: string;
+    extension: string;
+    sig: string;
+  }> = {},
+): string {
+  return encodeEasynewsReference({
+    hash: "fakehash0001",
+    filename: "Fake.Movie.2024.1080p.WEB-DL-GRP",
+    extension: ".mkv",
+    sig: "OLD-SIG",
+    ...overrides,
+  });
+}
+
+function freshRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ...fixtureRows()[0],
+    hash: "fakehash0001",
+    "0": "fakehash0001",
+    subject: "Fake.Show.S01E02.1080p.WEB-DL-GRP",
+    "6": "Fake.Show.S01E02.1080p.WEB-DL-GRP",
+    fn: "Fake.Show.1080p.WEB-DL-GRP",
+    "10": "Fake.Show.1080p.WEB-DL-GRP",
+    extension: ".mkv",
+    "2": ".mkv",
+    sig: "FRESH-SIG-VALUE",
+    ...overrides,
+  };
+}
 
 function fixtureRows(): Array<Record<string, unknown>> {
   return (SEARCH_FIXTURE.data as Array<Record<string, unknown>>).map((row) => ({
@@ -89,7 +138,7 @@ function makeConfig(
 
 interface CapturedRequest {
   url: URL;
-  init: RequestInit;
+  init: RequestInit & { proxy?: string };
 }
 
 type PageResult = Response | string;
@@ -154,6 +203,61 @@ function searchDocument(options: {
   document.page = options.page ?? 1;
   document.returned = options.rows.length;
   return JSON.stringify(document);
+}
+
+function searchDocumentWithoutPageCount(options: {
+  rows: Array<Record<string, unknown>>;
+  results: number;
+  page?: number;
+}): string {
+  const document = structuredClone(SEARCH_FIXTURE);
+  document.data = options.rows;
+  document.results = options.results;
+  delete document.numPages;
+  document.page = options.page ?? 1;
+  document.returned = options.rows.length;
+  return JSON.stringify(document);
+}
+
+const GLOBAL_PROXY_URL = "http://global-proxy-user:global-proxy-pass@proxy.example:8080";
+const INDEXER_PROXY_URL = "http://indexer-proxy-user:indexer-proxy-pass@indexer-proxy.example:3128";
+
+function loadResolvedEasynewsIndexer(options: {
+  aggregatorProxyUrl?: string;
+  indexerProxyUrl?: string;
+}): ResolvedIndexer {
+  const dir = mkdtempSync(join(tmpdir(), "nzb-easynews-proxy-test-"));
+  const configPath = join(dir, "config.yaml");
+  const secretsPath = join(dir, "secrets.yaml");
+  try {
+    writeFileSync(
+      configPath,
+      Bun.YAML.stringify({
+        aggregator:
+          options.aggregatorProxyUrl !== undefined ? { proxyUrl: options.aggregatorProxyUrl } : {},
+        indexers: [
+          {
+            name: "beta",
+            url: EASYNEWS_BASE_URL,
+            provider: "easynews",
+            ...(options.indexerProxyUrl !== undefined ? { proxyUrl: options.indexerProxyUrl } : {}),
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      secretsPath,
+      Bun.YAML.stringify({
+        auth: { apiKeys: [CLIENT_KEY] },
+        grabSecret: GRAB_SECRET,
+        indexers: [{ name: "beta", username: EASYNEWS_USERNAME, password: EASYNEWS_PASSWORD }],
+      }),
+    );
+    const config = loadRuntimeConfig({ CONFIG_PATH: configPath, SECRETS_PATH: secretsPath });
+    return config.indexers[0];
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 interface HarnessOptions {
@@ -402,15 +506,16 @@ test("rows map onto the normalized item type and feed deduplication", async () =
   const verified = grabService.verifyToken(token ?? "");
   expect(verified).not.toBeInstanceOf(GrabTokenError);
   if (!(verified instanceof GrabTokenError)) {
-    expect(verified.url.origin).toBe(EASYNEWS_SERVICE_ORIGIN);
-    const reference = verified.url.searchParams.get("ref");
-    expect(reference).not.toBeNull();
-    expect(decodeEasynewsReference(reference ?? "")).toEqual({
-      hash: "fakehash0001",
-      filename: mappedRow.fn as string,
-      extension: ".mkv",
-      sig: mappedRow.sig as string,
-    });
+    expect(verified.kind).toBe("reference");
+    if (verified.kind === "reference") {
+      expect(verified.reference).not.toContain("http");
+      expect(decodeEasynewsReference(verified.reference)).toEqual({
+        hash: "fakehash0001",
+        filename: mappedRow.fn as string,
+        extension: ".mkv",
+        sig: mappedRow.sig as string,
+      });
+    }
   }
   expect(item.enclosureUrl).not.toContain(EASYNEWS_USERNAME);
   expect(item.enclosureUrl).not.toContain(EASYNEWS_PASSWORD);
@@ -577,13 +682,956 @@ test("upstream failures are classified and counted per request", async () => {
   );
 });
 
-test("EasyNews provider grab is stubbed out for the later grab task", async () => {
-  const { fetch } = makeFetch(() => simpleResponse(makeRows(1)));
-  const { provider } = createHarness({ fetch });
-  const result = await provider.grab({});
+test("provider grab rejects a missing or malformed download reference without an upstream request", async () => {
+  const fetchImpl = makeFetch(() => new Response("unexpected", { status: 500 }));
+  const { provider, registry } = createHarness({ fetch: fetchImpl.fetch });
+  for (const request of [{}, { reference: "not-a-valid-reference" }]) {
+    const result = await provider.grab(request);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.status).toBe(500);
+      expect(result.errorXml).toContain('code="900"');
+    }
+  }
+  expect(fetchImpl.requests).toHaveLength(0);
+  expect(registry.get("aggregator_grabs_total", ["beta"])).toBe(0);
+  expect(registry.get("aggregator_indexer_errors_total", ["beta", "invalid_response"])).toBe(2);
+});
+
+test("provider grab decodes the reference and streams provider-supplied NZB bytes", async () => {
+  const fetchImpl = makeFetch((_page, request) => {
+    if (request.url.pathname === "/2.0/api/dl-nzb" && request.init.method === "POST") {
+      return new Response(NZB_FIXTURE_TEXT, {
+        status: 200,
+        headers: { "content-type": "text/nzb" },
+      });
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const { provider, registry, loggerMessages } = createHarness({
+    indexer: makeIndexer(),
+    fetch: fetchImpl.fetch,
+  });
+  const reference = makeReference();
+  const result = await provider.grab({ reference });
+  expect(result.ok).toBe(true);
+  if (!result.ok) {
+    return;
+  }
+  expect(result.status).toBe(200);
+  expect(result.headers["Content-Type"]).toBe("application/x-nzb");
+  expect(result.headers["Content-Disposition"]).toMatch(/^attachment; filename="[^"\\/]+\.nzb"$/u);
+  expect(await new Response(result.body).text()).toBe(NZB_FIXTURE_TEXT);
+
+  expect(fetchImpl.requests).toHaveLength(1);
+  const request = fetchImpl.requests[0];
+  expect(request.url.origin).toBe(EASYNEWS_SERVICE_ORIGIN);
+  expect(request.url.pathname).toBe("/2.0/api/dl-nzb");
+  expect(request.init.method).toBe("POST");
+  const headers = request.init.headers as Record<string, string>;
+  expect(headers.Authorization).toBe(
+    `Basic ${Buffer.from(`${EASYNEWS_USERNAME}:${EASYNEWS_PASSWORD}`, "utf8").toString("base64")}`,
+  );
+  const form = new URLSearchParams(String(request.init.body));
+  expect(form.get("autoNZB")).toBe("1");
+  expect(form.get("0&sig=OLD-SIG")).toBe(
+    `fakehash0001|${base64NoPadding("Fake.Movie.2024.1080p.WEB-DL-GRP")}:${base64NoPadding(".mkv")}`,
+  );
+  expect(form.get("i")).toBeNull();
+  expect(registry.get("aggregator_grabs_total", ["beta"])).toBe(1);
+  expect(registry.get("aggregator_indexer_requests_total", ["beta", "success"])).toBe(1);
+  expect(JSON.stringify(loggerMessages())).not.toContain(EASYNEWS_USERNAME);
+  expect(JSON.stringify(loggerMessages())).not.toContain(EASYNEWS_PASSWORD);
+});
+
+test("provider grab failure returns 500 code 900, records the error, and leaks no upstream body", async () => {
+  const fetchImpl = makeFetch((_page, request) => {
+    if (request.url.pathname === "/2.0/api/dl-nzb") {
+      return new Response("<html>upstream secret body</html>", {
+        status: 503,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const { provider, registry, loggerMessages } = createHarness({
+    indexer: makeIndexer(),
+    fetch: fetchImpl.fetch,
+  });
+  const result = await provider.grab({ reference: makeReference() });
   expect(result.ok).toBe(false);
   if (!result.ok) {
     expect(result.status).toBe(500);
-    expect(result.errorXml).toContain('code="900"');
+    expect(result.errorXml).toContain('<error code="900"');
+    expect(result.errorXml).not.toContain("upstream secret body");
+    expect(result.errorXml).not.toContain("<html");
   }
+  expect(registry.get("aggregator_grabs_total", ["beta"])).toBe(0);
+  expect(registry.get("aggregator_indexer_errors_total", ["beta", "http_status"])).toBe(1);
+  expect(registry.get("aggregator_indexer_requests_total", ["beta", "error"])).toBe(1);
+  const logs = JSON.stringify(loggerMessages());
+  expect(logs).not.toContain(EASYNEWS_PASSWORD);
+  expect(logs).not.toContain("upstream secret body");
+});
+
+test("provider host validation rejects a host outside the known EasyNews set before any request", async () => {
+  let requests = 0;
+  const fetchImpl: EasynewsFetch = async () => {
+    requests += 1;
+    return new Response(NZB_FIXTURE_TEXT, { status: 200 });
+  };
+  const indexer = makeIndexer({ url: "https://evil.example" });
+  const { provider, registry, loggerMessages } = createHarness({ indexer, fetch: fetchImpl });
+  const result = await provider.grab({ reference: makeReference() });
+  expect(result.ok).toBe(false);
+  if (!result.ok) {
+    expect(result.status).toBe(500);
+    expect(result.errorXml).toContain('<error code="900"');
+  }
+  expect(requests).toBe(0);
+  expect(registry.get("aggregator_grabs_total", ["beta"])).toBe(0);
+  expect(registry.get("aggregator_indexer_errors_total", ["beta", "invalid_response"])).toBe(1);
+  expect(registry.get("aggregator_indexer_requests_total", ["beta", "success"]) ?? 0).toBe(0);
+  expect(JSON.stringify(loggerMessages())).not.toContain(EASYNEWS_PASSWORD);
+});
+
+test("stale download reference triggers exactly one refresh search and a successful retry", async () => {
+  let nzbRequests = 0;
+  const fresh = freshRow();
+  const fetchImpl = makeFetch((_page, request) => {
+    if (request.url.pathname === "/2.0/api/dl-nzb") {
+      nzbRequests += 1;
+      if (nzbRequests === 1) {
+        return new Response("stale", { status: 404, headers: { "content-type": "text/plain" } });
+      }
+      return new Response(NZB_FIXTURE_TEXT, {
+        status: 200,
+        headers: { "content-type": "text/nzb" },
+      });
+    }
+    if (request.url.pathname === "/2.0/search/solr-search/advanced") {
+      return simpleResponse([fresh], 1, 1);
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const { provider, registry } = createHarness({
+    indexer: makeIndexer(),
+    fetch: fetchImpl.fetch,
+  });
+  const result = await provider.grab({ reference: makeReference({ sig: "OLD-SIG" }) });
+  expect(result.ok).toBe(true);
+  if (result.ok) {
+    expect(await new Response(result.body).text()).toBe(NZB_FIXTURE_TEXT);
+  }
+  const postRequests = fetchImpl.requests.filter(
+    (request) => request.url.pathname === "/2.0/api/dl-nzb",
+  );
+  const searchRequests = fetchImpl.requests.filter(
+    (request) => request.url.pathname === "/2.0/search/solr-search/advanced",
+  );
+  expect(postRequests).toHaveLength(2);
+  expect(searchRequests).toHaveLength(1);
+  const refresh = searchRequests[0];
+  expect(refresh.url.searchParams.get("fil")).toContain("Fake.Movie");
+  expect(refresh.url.searchParams.has("gps")).toBe(false);
+  expect(refresh.url.searchParams.get("pno")).toBe("1");
+  const retryForm = new URLSearchParams(String(postRequests[1].init.body));
+  expect(retryForm.get("0&sig=FRESH-SIG-VALUE")).not.toBeNull();
+  expect(registry.get("aggregator_grabs_total", ["beta"])).toBe(1);
+  expect(registry.get("aggregator_indexer_errors_total", ["beta", "http_status"])).toBe(1);
+  expect(registry.get("aggregator_indexer_requests_total", ["beta", "success"])).toBe(2);
+});
+
+test("always-stale download reference fails the grab with code 900 after one refresh", async () => {
+  const fetchImpl = makeFetch((_page, request) => {
+    if (request.url.pathname === "/2.0/api/dl-nzb") {
+      return new Response("stale-secret-body", {
+        status: 404,
+        headers: { "content-type": "text/plain" },
+      });
+    }
+    if (request.url.pathname === "/2.0/search/solr-search/advanced") {
+      return simpleResponse([freshRow()], 1, 1);
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const { provider, registry, loggerMessages } = createHarness({
+    indexer: makeIndexer(),
+    fetch: fetchImpl.fetch,
+  });
+  const result = await provider.grab({ reference: makeReference({ sig: "OLD-SIG" }) });
+  expect(result.ok).toBe(false);
+  if (!result.ok) {
+    expect(result.status).toBe(500);
+    expect(result.errorXml).toContain('<error code="900"');
+    expect(result.errorXml).not.toContain("stale-secret-body");
+  }
+  expect(
+    fetchImpl.requests.filter((request) => request.url.pathname === "/2.0/api/dl-nzb"),
+  ).toHaveLength(2);
+  expect(
+    fetchImpl.requests.filter(
+      (request) => request.url.pathname === "/2.0/search/solr-search/advanced",
+    ),
+  ).toHaveLength(1);
+  expect(registry.get("aggregator_grabs_total", ["beta"])).toBe(0);
+  expect(registry.get("aggregator_indexer_errors_total", ["beta", "http_status"])).toBe(2);
+  expect(JSON.stringify(loggerMessages())).not.toContain("stale-secret-body");
+});
+
+function makeGrabQuotas(): ReturnType<typeof createQuotaManager> {
+  const quota = { limit: 5, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const targets: QuotaTarget[] = [
+    { indexer: "beta", unit: "api", quota },
+    { indexer: "beta", unit: "nzb", quota },
+  ];
+  const logger = createLogger("error", { write: () => true });
+  const registry = createRegistry();
+  const metrics = createAggregatorMetrics(registry, {
+    indexers: ["beta"],
+    quotas: [
+      { indexer: "beta", unit: "api" },
+      { indexer: "beta", unit: "nzb" },
+    ],
+    quotaStore: true,
+  });
+  const store = createMemoryQuotaStore();
+  return createQuotaManager({ store, metrics, logger, targets });
+}
+
+test("provider grab reserves one nzb quota unit", async () => {
+  const fetchImpl = makeFetch((_page, request) => {
+    if (request.url.pathname === "/2.0/api/dl-nzb") {
+      return new Response(NZB_FIXTURE_TEXT, {
+        status: 200,
+        headers: { "content-type": "text/nzb" },
+      });
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const quotas = makeGrabQuotas();
+  const { provider } = createHarness({
+    indexer: makeIndexer(),
+    fetch: fetchImpl.fetch,
+    quotas,
+  });
+  const result = await provider.grab({ reference: makeReference() });
+  expect(result.ok).toBe(true);
+  expect((await quotas.getStatus("beta", "nzb"))?.used).toBe(1);
+  expect((await quotas.getStatus("beta", "api"))?.used).toBe(0);
+});
+
+test("stale reference refresh search reserves one api quota unit", async () => {
+  let nzbRequests = 0;
+  const fetchImpl = makeFetch((_page, request) => {
+    if (request.url.pathname === "/2.0/api/dl-nzb") {
+      nzbRequests += 1;
+      if (nzbRequests === 1) {
+        return new Response("stale", { status: 404, headers: { "content-type": "text/plain" } });
+      }
+      return new Response(NZB_FIXTURE_TEXT, {
+        status: 200,
+        headers: { "content-type": "text/nzb" },
+      });
+    }
+    if (request.url.pathname === "/2.0/search/solr-search/advanced") {
+      return simpleResponse([freshRow()], 1, 1);
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const quotas = makeGrabQuotas();
+  const { provider } = createHarness({
+    indexer: makeIndexer(),
+    fetch: fetchImpl.fetch,
+    quotas,
+  });
+  const result = await provider.grab({ reference: makeReference({ sig: "OLD-SIG" }) });
+  expect(result.ok).toBe(true);
+  expect((await quotas.getStatus("beta", "api"))?.used).toBe(1);
+  expect((await quotas.getStatus("beta", "nzb"))?.used).toBe(1);
+});
+
+function uniqueAccount(label: string): { username: string; password: string } {
+  return { username: `easynews-user-${label}`, password: `easynews-pass-${label}` };
+}
+
+function createGate(): { promise: Promise<void>; open: () => void } {
+  let open: () => void = () => {};
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
+async function waitForCondition(condition: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for condition");
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1);
+    });
+  }
+}
+
+function makeBlockingFetch(gate: Promise<void>): {
+  fetch: EasynewsFetch;
+  state: { inFlight: number; maxInFlight: number; started: number };
+} {
+  const state = { inFlight: 0, maxInFlight: 0, started: 0 };
+  const fetchImpl: EasynewsFetch = async () => {
+    state.started += 1;
+    state.inFlight += 1;
+    state.maxInFlight = Math.max(state.maxInFlight, state.inFlight);
+    await gate;
+    state.inFlight -= 1;
+    return simpleResponse(makeRows(1));
+  };
+  return { fetch: fetchImpl, state };
+}
+
+test("aggregator_easynews_stopped is pre-registered at zero for every configured indexer and has only the indexer label", () => {
+  const registry = createRegistry();
+  createAggregatorMetrics(registry, { indexers: ["alpha", "beta"] });
+  const rendered = registry.render();
+  for (const indexer of ["alpha", "beta"]) {
+    expect(registry.get("aggregator_easynews_stopped", [indexer])).toBe(0);
+    expect(rendered).toContain(`aggregator_easynews_stopped{indexer="${indexer}"} 0`);
+  }
+  const lines = rendered
+    .split("\n")
+    .filter((line) => line.startsWith("aggregator_easynews_stopped{"));
+  expect(lines).toHaveLength(2);
+  for (const line of lines) {
+    const match = /^aggregator_easynews_stopped\{([^}]*)\} 0$/u.exec(line);
+    expect(match).not.toBeNull();
+    if (match !== null) {
+      expect(match[1]).toMatch(/^indexer="(?:alpha|beta)"$/u);
+      expect(match[1].split(",")).toHaveLength(1);
+    }
+  }
+});
+
+test("concurrency limit of one keeps simultaneous EasyNews requests to one in flight", async () => {
+  const account = uniqueAccount("concurrency-one");
+  const indexer = makeIndexer({
+    name: "beta",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const gate = createGate();
+  const blocking = makeBlockingFetch(gate.promise);
+  const { provider } = createHarness({ indexer, fetch: blocking.fetch });
+
+  const first = provider.search(makeRequest(), makeContext());
+  try {
+    await waitForCondition(() => blocking.state.started === 1);
+    const second = provider.search(makeRequest(), makeContext());
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(blocking.state.started).toBe(1);
+    expect(blocking.state.inFlight).toBe(1);
+    expect(blocking.state.maxInFlight).toBe(1);
+    gate.open();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.status).toBe("success");
+    expect(secondResult.status).toBe("success");
+    expect(blocking.state.started).toBe(2);
+    expect(blocking.state.maxInFlight).toBe(1);
+  } finally {
+    gate.open();
+  }
+});
+
+test("concurrency limit of two allows two EasyNews requests in flight at once", async () => {
+  const account = uniqueAccount("concurrency-two");
+  const indexer = makeIndexer({
+    name: "beta",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 2, maxConsecutiveFailures: 3 },
+  });
+  const gate = createGate();
+  const blocking = makeBlockingFetch(gate.promise);
+  const { provider } = createHarness({ indexer, fetch: blocking.fetch });
+
+  const first = provider.search(makeRequest(), makeContext());
+  const second = provider.search(makeRequest(), makeContext());
+  try {
+    await waitForCondition(() => blocking.state.started === 2);
+    expect(blocking.state.inFlight).toBe(2);
+    expect(blocking.state.maxInFlight).toBe(2);
+    gate.open();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.status).toBe("success");
+    expect(secondResult.status).toBe("success");
+    expect(blocking.state.maxInFlight).toBe(2);
+  } finally {
+    gate.open();
+  }
+});
+
+test("two indexers with the same account share one concurrency limit", async () => {
+  const account = uniqueAccount("shared-account");
+  const gate = createGate();
+  const blocking = makeBlockingFetch(gate.promise);
+  const firstIndexer = makeIndexer({
+    name: "alpha",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const secondIndexer = makeIndexer({
+    name: "beta",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const firstHarness = createHarness({ indexer: firstIndexer, fetch: blocking.fetch });
+  const secondHarness = createHarness({ indexer: secondIndexer, fetch: blocking.fetch });
+
+  const first = firstHarness.provider.search(makeRequest(), makeContext());
+  try {
+    await waitForCondition(() => blocking.state.started === 1);
+    const second = secondHarness.provider.search(makeRequest(), makeContext());
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(blocking.state.started).toBe(1);
+    expect(blocking.state.maxInFlight).toBe(1);
+    gate.open();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.status).toBe("success");
+    expect(secondResult.status).toBe("success");
+    expect(blocking.state.started).toBe(2);
+    expect(blocking.state.maxInFlight).toBe(1);
+  } finally {
+    gate.open();
+  }
+});
+
+test("two indexers with different accounts have independent concurrency limits", async () => {
+  const firstAccount = uniqueAccount("separate-account-a");
+  const secondAccount = uniqueAccount("separate-account-b");
+  const gate = createGate();
+  const blocking = makeBlockingFetch(gate.promise);
+  const firstIndexer = makeIndexer({
+    name: "alpha",
+    ...firstAccount,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const secondIndexer = makeIndexer({
+    name: "beta",
+    ...secondAccount,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const firstHarness = createHarness({ indexer: firstIndexer, fetch: blocking.fetch });
+  const secondHarness = createHarness({ indexer: secondIndexer, fetch: blocking.fetch });
+
+  const first = firstHarness.provider.search(makeRequest(), makeContext());
+  const second = secondHarness.provider.search(makeRequest(), makeContext());
+  try {
+    await waitForCondition(() => blocking.state.started === 2);
+    expect(blocking.state.inFlight).toBe(2);
+    expect(blocking.state.maxInFlight).toBe(2);
+    gate.open();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.status).toBe("success");
+    expect(secondResult.status).toBe("success");
+  } finally {
+    gate.open();
+  }
+});
+
+test("a request waiting for an EasyNews slot does not delay another indexer", async () => {
+  const blockedAccount = uniqueAccount("blocked-indexer");
+  const healthyAccount = uniqueAccount("healthy-indexer");
+  const gate = createGate();
+  const blocking = makeBlockingFetch(gate.promise);
+  const blockedIndexer = makeIndexer({
+    name: "blocked",
+    ...blockedAccount,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const healthyIndexer = makeIndexer({
+    name: "healthy",
+    ...healthyAccount,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const blockedHarness = createHarness({
+    indexer: blockedIndexer,
+    fetch: blocking.fetch,
+  });
+  const healthyFetch = makeFetch(() => simpleResponse(makeRows(1)));
+  const healthyHarness = createHarness({
+    indexer: healthyIndexer,
+    fetch: healthyFetch.fetch,
+  });
+
+  const holder = blockedHarness.provider.search(makeRequest(), makeContext());
+  try {
+    await waitForCondition(() => blocking.state.started === 1);
+    const waiter = blockedHarness.provider.search(makeRequest(), makeContext());
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    const healthyResult = await healthyHarness.provider.search(makeRequest(), makeContext());
+    expect(healthyResult.status).toBe("success");
+    expect(healthyResult.items).toHaveLength(1);
+    expect(healthyFetch.requests).toHaveLength(1);
+    expect(blocking.state.started).toBe(1);
+    gate.open();
+    const [holderResult, waiterResult] = await Promise.all([holder, waiter]);
+    expect(holderResult.status).toBe("success");
+    expect(waiterResult.status).toBe("success");
+  } finally {
+    gate.open();
+  }
+});
+
+test("a request that cannot obtain an EasyNews slot within its timeout fails only that indexer", async () => {
+  const account = uniqueAccount("slot-timeout");
+  const gate = createGate();
+  const blocking = makeBlockingFetch(gate.promise);
+  const holderIndexer = makeIndexer({
+    name: "holder",
+    ...account,
+    timeoutMs: 5000,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const waiterIndexer = makeIndexer({
+    name: "waiter",
+    ...account,
+    timeoutMs: 40,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  const holderHarness = createHarness({ indexer: holderIndexer, fetch: blocking.fetch });
+  const waiterFetch = makeFetch(() => simpleResponse(makeRows(1)));
+  const waiterHarness = createHarness({
+    indexer: waiterIndexer,
+    fetch: waiterFetch.fetch,
+    now: () => Date.now(),
+  });
+
+  const holder = holderHarness.provider.search(makeRequest(), makeContext());
+  try {
+    await waitForCondition(() => blocking.state.started === 1);
+    const waiterResult = await waiterHarness.provider.search(makeRequest(), makeContext());
+    expect(waiterResult.status).toBe("error");
+    expect(waiterResult.reason).toBe("timeout");
+    expect(waiterResult.fetchedPages).toBe(0);
+    expect(waiterFetch.requests).toHaveLength(0);
+    expect(
+      waiterHarness.registry.get("aggregator_indexer_errors_total", ["waiter", "timeout"]),
+    ).toBe(1);
+    expect(
+      waiterHarness.registry.get("aggregator_indexer_requests_total", ["waiter", "timeout"]),
+    ).toBe(0);
+    expect(blocking.state.started).toBe(1);
+    gate.open();
+    const holderResult = await holder;
+    expect(holderResult.status).toBe("success");
+    expect(blocking.state.maxInFlight).toBe(1);
+  } finally {
+    gate.open();
+  }
+});
+
+test("repeated authentication failures stop an EasyNews indexer without stopping another indexer on the same account", async () => {
+  const account = uniqueAccount("breaker-auth");
+  const indexer = makeIndexer({
+    name: "beta",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 2 },
+  });
+  const denied = makeFetch(
+    () =>
+      new Response("denied", {
+        status: 401,
+        headers: { "content-type": "text/plain" },
+      }),
+  );
+  const harness = createHarness({ indexer, fetch: denied.fetch });
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = await harness.provider.search(makeRequest(), makeContext());
+    expect(result.status).toBe("error");
+    expect(result.reason).toBe("http_status");
+  }
+  expect(denied.requests).toHaveLength(2);
+  expect(harness.registry.get("aggregator_easynews_stopped", ["beta"])).toBe(1);
+  const stoppedLogs = harness
+    .loggerMessages()
+    .filter((entry) => entry.msg === "easynews provider stopped");
+  expect(stoppedLogs).toHaveLength(1);
+  expect(stoppedLogs[0]).toMatchObject({ indexer: "beta", trigger: "authentication" });
+
+  const stoppedResult = await harness.provider.search(makeRequest(), makeContext());
+  expect(stoppedResult.status).toBe("error");
+  expect(stoppedResult.reason).toBe("provider_stopped");
+  expect(denied.requests).toHaveLength(2);
+  const rendered = harness.registry.render();
+  expect(rendered).toContain('aggregator_easynews_stopped{indexer="beta"} 1');
+  expect(rendered).not.toContain('aggregator_easynews_stopped{indexer="beta",');
+
+  const healthyIndexer = makeIndexer({
+    name: "gamma",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 2 },
+  });
+  const healthyFetch = makeFetch(() => simpleResponse(makeRows(1)));
+  const healthyHarness = createHarness({
+    indexer: healthyIndexer,
+    fetch: healthyFetch.fetch,
+  });
+  const healthyResult = await healthyHarness.provider.search(makeRequest(), makeContext());
+  expect(healthyResult.status).toBe("success");
+  expect(healthyResult.items).toHaveLength(1);
+  expect(healthyFetch.requests).toHaveLength(1);
+  expect(healthyHarness.registry.get("aggregator_easynews_stopped", ["gamma"])).toBe(0);
+});
+
+test("allowance failures count toward the circuit breaker threshold", async () => {
+  const account = uniqueAccount("breaker-allowance");
+  const indexer = makeIndexer({
+    name: "beta",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 2 },
+  });
+  let calls = 0;
+  const fetchImpl: EasynewsFetch = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response("denied", {
+        status: 403,
+        headers: { "content-type": "text/plain" },
+      });
+    }
+    return new Response("", { status: 200 });
+  };
+  const harness = createHarness({ indexer, fetch: fetchImpl });
+
+  const first = await harness.provider.search(makeRequest(), makeContext());
+  expect(first.status).toBe("error");
+  expect(first.reason).toBe("http_status");
+  expect(harness.registry.get("aggregator_easynews_stopped", ["beta"])).toBe(0);
+  const second = await harness.provider.search(makeRequest(), makeContext());
+  expect(second.status).toBe("error");
+  expect(second.reason).toBe("quota_exhausted");
+  expect(calls).toBe(2);
+  expect(harness.registry.get("aggregator_easynews_stopped", ["beta"])).toBe(1);
+  const stoppedLogs = harness
+    .loggerMessages()
+    .filter((entry) => entry.msg === "easynews provider stopped");
+  expect(stoppedLogs).toHaveLength(1);
+  expect(stoppedLogs[0]).toMatchObject({ indexer: "beta", trigger: "allowance" });
+
+  const stoppedResult = await harness.provider.search(makeRequest(), makeContext());
+  expect(stoppedResult.status).toBe("error");
+  expect(calls).toBe(2);
+});
+
+test("the circuit breaker does not trip before the threshold and resets after a success", async () => {
+  const account = uniqueAccount("breaker-threshold");
+  const indexer = makeIndexer({
+    name: "beta",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 3 },
+  });
+  let calls = 0;
+  const fetchImpl: EasynewsFetch = async () => {
+    calls += 1;
+    if (calls === 3) {
+      return simpleResponse(makeRows(1));
+    }
+    return new Response("denied", {
+      status: 401,
+      headers: { "content-type": "text/plain" },
+    });
+  };
+  const harness = createHarness({ indexer, fetch: fetchImpl });
+
+  await harness.provider.search(makeRequest(), makeContext());
+  await harness.provider.search(makeRequest(), makeContext());
+  expect(calls).toBe(2);
+  expect(harness.registry.get("aggregator_easynews_stopped", ["beta"])).toBe(0);
+
+  const success = await harness.provider.search(makeRequest(), makeContext());
+  expect(success.status).toBe("success");
+  expect(calls).toBe(3);
+  expect(harness.registry.get("aggregator_easynews_stopped", ["beta"])).toBe(0);
+
+  await harness.provider.search(makeRequest(), makeContext());
+  await harness.provider.search(makeRequest(), makeContext());
+  expect(calls).toBe(5);
+  expect(harness.registry.get("aggregator_easynews_stopped", ["beta"])).toBe(0);
+
+  const tripping = await harness.provider.search(makeRequest(), makeContext());
+  expect(tripping.status).toBe("error");
+  expect(tripping.reason).toBe("http_status");
+  expect(calls).toBe(6);
+  expect(harness.registry.get("aggregator_easynews_stopped", ["beta"])).toBe(1);
+
+  const stopped = await harness.provider.search(makeRequest(), makeContext());
+  expect(stopped.status).toBe("error");
+  expect(calls).toBe(6);
+});
+
+test("empty search response marks the api quota exhausted so the next search skips with quota_api", async () => {
+  const quota = { limit: 5, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const targets: QuotaTarget[] = [{ indexer: "beta", unit: "api", quota }];
+  const quotaRegistry = createRegistry();
+  const quotaMetrics = createAggregatorMetrics(quotaRegistry, {
+    indexers: ["beta"],
+    quotas: [{ indexer: "beta", unit: "api" }],
+    quotaStore: true,
+  });
+  const quotas = createQuotaManager({
+    store: createMemoryQuotaStore(),
+    metrics: quotaMetrics,
+    logger: createLogger("error", { write: () => true }),
+    targets,
+  });
+  const { fetch, requests } = makeFetch(() => new Response("", { status: 200 }));
+  const harness = createHarness({ fetch, quotas });
+
+  const first = await harness.provider.search(makeRequest(), makeContext());
+  expect(first.status).toBe("error");
+  expect(first.reason).toBe("quota_exhausted");
+  expect(first.fetchedPages).toBe(0);
+  expect(first.quota).toEqual({ unit: "api", used: 5, limit: 5 });
+  expect(harness.registry.get("aggregator_indexer_errors_total", ["beta", "quota_exhausted"])).toBe(
+    1,
+  );
+  expect(quotaRegistry.get("aggregator_indexer_quota_exhausted", ["beta", "api"])).toBe(1);
+  expect(quotaRegistry.get("aggregator_indexer_quota_used", ["beta", "api"])).toBe(5);
+  expect((await quotas.getStatus("beta", "api"))?.allowed).toBe(false);
+  expect(requests).toHaveLength(1);
+
+  const second = await harness.provider.search(makeRequest(), makeContext());
+  expect(second.status).toBe("skipped");
+  expect(second.reason).toBe("quota_api");
+  expect(second.quota).toEqual({ unit: "api", used: 5, limit: 5 });
+  expect(second.fetchedPages).toBe(0);
+  expect(requests).toHaveLength(1);
+  expect(harness.registry.get("aggregator_indexer_requests_total", ["beta", "success"])).toBe(1);
+});
+
+test("stopped outcome uses a distinct reason without marking any quota exhausted", async () => {
+  const account = uniqueAccount("breaker-outcome-reason");
+  const quota = { limit: 10, reset: "daily" as const, resetTime: "00:00", timezone: "UTC" };
+  const targets: QuotaTarget[] = [{ indexer: "beta", unit: "api", quota }];
+  const quotaRegistry = createRegistry();
+  const quotaMetrics = createAggregatorMetrics(quotaRegistry, {
+    indexers: ["beta"],
+    quotas: [{ indexer: "beta", unit: "api" }],
+    quotaStore: true,
+  });
+  const quotas = createQuotaManager({
+    store: createMemoryQuotaStore(),
+    metrics: quotaMetrics,
+    logger: createLogger("error", { write: () => true }),
+    targets,
+  });
+  const indexer = makeIndexer({
+    name: "beta",
+    ...account,
+    easynews: { pageSize: 2, maxPages: 1, concurrency: 1, maxConsecutiveFailures: 2 },
+  });
+  const denied = makeFetch(
+    () =>
+      new Response("denied", {
+        status: 401,
+        headers: { "content-type": "text/plain" },
+      }),
+  );
+  const harness = createHarness({ indexer, fetch: denied.fetch, quotas });
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = await harness.provider.search(makeRequest(), makeContext());
+    expect(result.status).toBe("error");
+    expect(result.reason).toBe("http_status");
+  }
+  expect(harness.registry.get("aggregator_easynews_stopped", ["beta"])).toBe(1);
+  const stoppedLogs = harness
+    .loggerMessages()
+    .filter((entry) => entry.msg === "easynews provider stopped");
+  expect(stoppedLogs).toHaveLength(1);
+  expect(stoppedLogs[0]).toMatchObject({
+    indexer: "beta",
+    trigger: "authentication",
+    threshold: 2,
+  });
+  expect(String(stoppedLogs[0].detail)).toContain("authentication");
+
+  const stopped = await harness.provider.search(makeRequest(), makeContext());
+  expect(stopped.status).toBe("error");
+  expect(stopped.reason).toBe("provider_stopped");
+  expect(stopped.reason).not.toBe("quota_exhausted");
+  expect(denied.requests).toHaveLength(2);
+  expect(harness.registry.get("aggregator_indexer_errors_total", ["beta", "http_status"])).toBe(2);
+  expect(
+    harness.registry.get("aggregator_indexer_errors_total", ["beta", "provider_stopped"]),
+  ).toBeUndefined();
+  expect(harness.registry.render()).not.toContain('reason="provider_stopped"');
+  expect(quotaRegistry.get("aggregator_indexer_quota_exhausted", ["beta", "api"])).toBe(0);
+  expect(quotaRegistry.get("aggregator_indexer_quota_used", ["beta", "api"])).toBe(2);
+  const quotaStatus = await quotas.getStatus("beta", "api");
+  expect(quotaStatus?.allowed).toBe(true);
+  expect(quotaStatus?.used).toBe(2);
+});
+
+test("EasyNews search requests honour global, indexer override, and direct proxy selection", async () => {
+  const cases: Array<{
+    label: string;
+    aggregatorProxyUrl?: string;
+    indexerProxyUrl?: string;
+    expected?: string;
+  }> = [
+    {
+      label: "global proxy",
+      aggregatorProxyUrl: GLOBAL_PROXY_URL,
+      expected: GLOBAL_PROXY_URL,
+    },
+    {
+      label: "indexer proxy override",
+      aggregatorProxyUrl: GLOBAL_PROXY_URL,
+      indexerProxyUrl: INDEXER_PROXY_URL,
+      expected: INDEXER_PROXY_URL,
+    },
+    {
+      label: "empty indexer proxy forces direct connection",
+      aggregatorProxyUrl: GLOBAL_PROXY_URL,
+      indexerProxyUrl: "",
+      expected: undefined,
+    },
+  ];
+  for (const testCase of cases) {
+    const indexer = loadResolvedEasynewsIndexer({
+      ...(testCase.aggregatorProxyUrl !== undefined
+        ? { aggregatorProxyUrl: testCase.aggregatorProxyUrl }
+        : {}),
+      ...(testCase.indexerProxyUrl !== undefined
+        ? { indexerProxyUrl: testCase.indexerProxyUrl }
+        : {}),
+    });
+    expect(indexer.proxyUrl).toBe(testCase.expected);
+    const fetchImpl = makeFetch(() => simpleResponse(makeRows(1)));
+    const harness = createHarness({ indexer, fetch: fetchImpl.fetch });
+    const result = await harness.provider.search(makeRequest(), makeContext());
+    expect(result.status).toBe("success");
+    expect(fetchImpl.requests).toHaveLength(1);
+    expect(fetchImpl.requests[0].init.proxy).toBe(testCase.expected);
+    const logs = JSON.stringify(harness.loggerMessages());
+    expect(logs).not.toContain("proxy-user");
+    expect(logs).not.toContain("proxy-pass");
+    expect(logs).not.toContain(GLOBAL_PROXY_URL);
+    expect(logs).not.toContain(INDEXER_PROXY_URL);
+  }
+});
+
+test("EasyNews grab requests honour the configured proxy without logging credentials", async () => {
+  const indexer = loadResolvedEasynewsIndexer({ aggregatorProxyUrl: GLOBAL_PROXY_URL });
+  const fetchImpl = makeFetch((_page, request) => {
+    if (request.url.pathname === "/2.0/api/dl-nzb") {
+      return new Response(NZB_FIXTURE_TEXT, {
+        status: 200,
+        headers: { "content-type": "text/nzb" },
+      });
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const harness = createHarness({ indexer, fetch: fetchImpl.fetch });
+  const result = await harness.provider.grab({ reference: makeReference() });
+  expect(result.ok).toBe(true);
+  expect(fetchImpl.requests).toHaveLength(1);
+  expect(fetchImpl.requests[0].init.proxy).toBe(GLOBAL_PROXY_URL);
+  const logs = JSON.stringify(harness.loggerMessages());
+  expect(logs).not.toContain("proxy-user");
+  expect(logs).not.toContain("proxy-pass");
+  expect(logs).not.toContain(GLOBAL_PROXY_URL);
+});
+
+test("indexers sharing one account use the highest configured concurrency", async () => {
+  for (const [label, firstConcurrency, secondConcurrency] of [
+    ["low-then-high", 1, 2],
+    ["high-then-low", 2, 1],
+  ] as const) {
+    const account = uniqueAccount(`shared-highest-${label}`);
+    const gate = createGate();
+    const blocking = makeBlockingFetch(gate.promise);
+    const firstIndexer = makeIndexer({
+      name: "alpha",
+      ...account,
+      easynews: {
+        pageSize: 2,
+        maxPages: 1,
+        concurrency: firstConcurrency,
+        maxConsecutiveFailures: 3,
+      },
+    });
+    const secondIndexer = makeIndexer({
+      name: "beta",
+      ...account,
+      easynews: {
+        pageSize: 2,
+        maxPages: 1,
+        concurrency: secondConcurrency,
+        maxConsecutiveFailures: 3,
+      },
+    });
+    const firstHarness = createHarness({ indexer: firstIndexer, fetch: blocking.fetch });
+    const secondHarness = createHarness({ indexer: secondIndexer, fetch: blocking.fetch });
+    const first = firstHarness.provider.search(makeRequest(), makeContext());
+    const second = secondHarness.provider.search(makeRequest(), makeContext());
+    try {
+      await waitForCondition(() => blocking.state.started === 2);
+      expect(blocking.state.inFlight).toBe(2);
+      expect(blocking.state.maxInFlight).toBe(2);
+    } finally {
+      gate.open();
+    }
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.status).toBe("success");
+    expect(secondResult.status).toBe("success");
+    expect(blocking.state.maxInFlight).toBe(2);
+  }
+});
+
+test("an empty page ends paging when the service omits a page count", async () => {
+  const { fetch, requests } = makeFetch((page) => {
+    const rows = page === 1 ? makeRows(2, 0) : [];
+    return new Response(searchDocumentWithoutPageCount({ rows, results: 10, page }), {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  });
+  const { provider, registry } = createHarness({ fetch });
+  const result = await provider.search(
+    makeRequest({ limit: 10, upstreamLimit: 10 }),
+    makeContext(),
+  );
+  expect(requests.map((request) => request.url.searchParams.get("pno"))).toEqual(["1", "2"]);
+  expect(result.fetchedPages).toBe(2);
+  expect(result.items).toHaveLength(2);
+  expect(registry.get("aggregator_indexer_requests_total", ["beta", "success"])).toBe(2);
+});
+
+test("a page whose rows are all unusable ends paging when no page count is reported", async () => {
+  const invalidRow = makeRows(1, 99)[0];
+  delete invalidRow.hash;
+  delete invalidRow["0"];
+  const { fetch, requests } = makeFetch((page) => {
+    const rows = page === 1 ? makeRows(2, 0) : page === 2 ? [invalidRow] : makeRows(2, 10);
+    return new Response(searchDocumentWithoutPageCount({ rows, results: 10, page }), {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  });
+  const { provider } = createHarness({ fetch });
+  const result = await provider.search(
+    makeRequest({ limit: 10, upstreamLimit: 10 }),
+    makeContext(),
+  );
+  expect(requests.map((request) => request.url.searchParams.get("pno"))).toEqual(["1", "2"]);
+  expect(result.fetchedPages).toBe(2);
 });

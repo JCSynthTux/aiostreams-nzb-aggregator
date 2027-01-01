@@ -413,10 +413,12 @@ export interface EasynewsSearchUrlOptions {
   pageSize: number;
   /** 1-based page number. */
   page: number;
+  /** Service base URL; defaults to the pinned EasyNews base URL. */
+  baseUrl?: string;
 }
 
 export function buildEasynewsSearchUrl(options: EasynewsSearchUrlOptions): URL {
-  const url = new URL(EASYNEWS_SEARCH_PATH, EASYNEWS_BASE_URL);
+  const url = new URL(EASYNEWS_SEARCH_PATH, options.baseUrl ?? EASYNEWS_BASE_URL);
   const params = url.searchParams;
   params.set("fly", "2");
   params.set("sb", "1");
@@ -449,8 +451,8 @@ export interface EasynewsNzbItem {
   sig: string;
 }
 
-export function buildEasynewsNzbUrl(): URL {
-  return new URL(EASYNEWS_NZB_PATH, EASYNEWS_BASE_URL);
+export function buildEasynewsNzbUrl(baseUrl?: string): URL {
+  return new URL(EASYNEWS_NZB_PATH, baseUrl ?? EASYNEWS_BASE_URL);
 }
 
 function base64StandardNoPadding(input: string): string {
@@ -665,7 +667,7 @@ export function titleMatchesEpisode(title: string, filter: EasynewsEpisodeFilter
   return absoluteEpisodeNumbers(title).includes(filter.episode);
 }
 
-export type EasynewsFetch = (url: URL, init: RequestInit) => Promise<Response>;
+export type EasynewsFetch = (url: URL, init: RequestInit & { proxy?: string }) => Promise<Response>;
 
 export interface EasynewsObserver {
   metrics: AggregatorMetrics;
@@ -679,6 +681,12 @@ export interface EasynewsClientDeps {
   fetch?: EasynewsFetch;
   observer?: EasynewsObserver;
   userAgent?: string;
+  /** Service base URL; defaults to the pinned EasyNews base URL. */
+  baseUrl?: string;
+  /** Effective upstream proxy URL; absent for a direct connection. */
+  proxyUrl?: string;
+  /** Hosts the provider's protocol is known to contact; defaults to `baseUrl`. */
+  allowedOrigins?: readonly string[];
 }
 
 export interface EasynewsSearchRequest extends EasynewsSearchUrlOptions {
@@ -697,8 +705,11 @@ export interface EasynewsClient {
   fetchNzb(request: EasynewsNzbRequest): Promise<Uint8Array>;
 }
 
-function isEasynewsServiceUrl(url: URL): boolean {
-  return url.origin === EASYNEWS_SERVICE_ORIGIN;
+export function isEasynewsServiceUrl(
+  url: URL,
+  allowedOrigins: readonly string[] = [EASYNEWS_SERVICE_ORIGIN],
+): boolean {
+  return allowedOrigins.some((origin) => url.origin === origin);
 }
 
 interface RawResponse {
@@ -709,6 +720,8 @@ interface RawResponse {
 
 export function createEasynewsClient(deps: EasynewsClientDeps): EasynewsClient {
   const fetchImpl: EasynewsFetch = deps.fetch ?? ((url, init) => fetch(url, init));
+  const baseUrl = deps.baseUrl ?? EASYNEWS_BASE_URL;
+  const allowedOrigins = deps.allowedOrigins ?? [new URL(baseUrl).origin];
   const authorization = `Basic ${Buffer.from(`${deps.username}:${deps.password}`, "utf8").toString("base64")}`;
   const observer = deps.observer;
   const nowMs = (): number => observer?.now?.() ?? Date.now();
@@ -725,7 +738,7 @@ export function createEasynewsClient(deps: EasynewsClientDeps): EasynewsClient {
     timeoutMs: number,
     signal: AbortSignal | undefined,
   ): Promise<RawResponse> => {
-    if (!isEasynewsServiceUrl(url)) {
+    if (!isEasynewsServiceUrl(url, allowedOrigins)) {
       throw new EasynewsError("invalid_response", "Refused to contact a non-EasyNews host", {
         code: "untrusted_host",
       });
@@ -778,13 +791,17 @@ export function createEasynewsClient(deps: EasynewsClientDeps): EasynewsClient {
       Math.max(1, timeoutMs),
     );
     try {
+      const requestInit: RequestInit & { proxy?: string } = {
+        ...init,
+        redirect: "manual",
+        signal: controller.signal,
+      };
+      if (deps.proxyUrl !== undefined) {
+        requestInit.proxy = deps.proxyUrl;
+      }
       let response: Response;
       try {
-        response = await fetchImpl(url, {
-          ...init,
-          redirect: "manual",
-          signal: controller.signal,
-        });
+        response = await fetchImpl(url, requestInit);
       } catch {
         const durationMs = Math.max(0, nowMs() - startedAt);
         if (timedOut) {
@@ -861,7 +878,13 @@ export function createEasynewsClient(deps: EasynewsClientDeps): EasynewsClient {
   };
 
   const search = async (request: EasynewsSearchRequest): Promise<EasynewsSearchResponse> => {
-    const url = buildEasynewsSearchUrl(request);
+    const url = buildEasynewsSearchUrl({
+      query: request.query,
+      ...(request.mode !== undefined ? { mode: request.mode } : {}),
+      pageSize: request.pageSize,
+      page: request.page,
+      baseUrl,
+    });
     const headers: Record<string, string> = {
       Authorization: authorization,
       Accept: "application/json, text/plain, */*",
@@ -912,7 +935,7 @@ export function createEasynewsClient(deps: EasynewsClientDeps): EasynewsClient {
   };
 
   const fetchNzb = async (request: EasynewsNzbRequest): Promise<Uint8Array> => {
-    const url = buildEasynewsNzbUrl();
+    const url = buildEasynewsNzbUrl(baseUrl);
     const form = buildEasynewsNzbForm(request.items);
     const headers: Record<string, string> = {
       Authorization: authorization,

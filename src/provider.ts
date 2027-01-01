@@ -27,7 +27,7 @@ export interface SearchParams {
 }
 
 export type IndexerOutcomeStatus = "success" | "error" | "skipped" | "partial";
-export type IndexerOutcomeReason = UpstreamErrorReason | "quota_api";
+export type IndexerOutcomeReason = UpstreamErrorReason | "quota_api" | "provider_stopped";
 
 export interface IndexerOutcomeQuota {
   unit: QuotaUnit;

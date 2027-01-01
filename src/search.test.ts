@@ -1577,7 +1577,10 @@ test("enclosure URLs target the aggregator with encoded caller key and signed to
     expect(verified).not.toHaveProperty("reason");
     if (!("reason" in verified)) {
       expect(verified.indexer.name).toBe("alpha");
-      expect(verified.url.origin).toBe(server.origin);
+      expect(verified.kind).toBe("url");
+      if (verified.kind === "url") {
+        expect(verified.url.origin).toBe(server.origin);
+      }
     }
   } finally {
     server.server.stop(true);

@@ -393,6 +393,10 @@ export interface AggregatorMetrics {
   easynewsRowsDroppedTotal: {
     inc(indexer: string, value?: number): void;
   };
+  /** Whether the EasyNews provider is stopped after repeated failures for an indexer. */
+  easynewsStopped: {
+    set(indexer: string, value: number): void;
+  };
   grabsTotal: {
     inc(indexer: string): void;
   };
@@ -484,6 +488,11 @@ export function createAggregatorMetrics(
     "Total EasyNews result rows dropped as unusable by indexer.",
     ["indexer"],
   );
+  const easynewsStopped = registry.gauge(
+    "aggregator_easynews_stopped",
+    "Whether the EasyNews provider has stopped querying after repeated authentication or allowance failures (1) or queries normally (0) by indexer.",
+    ["indexer"],
+  );
   const grabs = registry.counter(
     "aggregator_grabs_total",
     "Total successful NZB grabs by indexer.",
@@ -551,6 +560,7 @@ export function createAggregatorMetrics(
     activeUpstream.preregister([indexer]);
     searchResults.preregister([indexer]);
     easynewsRowsDropped.preregister([indexer]);
+    easynewsStopped.preregister([indexer]);
     grabs.preregister([indexer]);
     for (const status of UPSTREAM_STATUSES) {
       indexerRequests.preregister([indexer, status]);
@@ -604,6 +614,11 @@ export function createAggregatorMetrics(
     easynewsRowsDroppedTotal: {
       inc(indexer: string, value = 1): void {
         easynewsRowsDropped.inc([indexer], value);
+      },
+    },
+    easynewsStopped: {
+      set(indexer: string, value: number): void {
+        easynewsStopped.set(value, [indexer]);
       },
     },
     grabsTotal: {

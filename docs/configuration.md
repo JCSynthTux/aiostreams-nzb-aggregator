@@ -79,7 +79,7 @@ The inbound request's User-Agent is never forwarded upstream.
 
 ## `indexers[]`
 
-Each entry is one upstream Newznab indexer. Names must be unique and non-empty.
+Each entry is one upstream indexer: Newznab by default, or EasyNews when `provider: easynews` is set (see [Native EasyNews provider](#native-easynews-provider)). Names must be unique and non-empty.
 
 | Field              | Type                                                       | Default                        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------------ | ---------------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -399,6 +399,80 @@ indexers:
 
 EasyNews's own agreement permits use by newsreaders and on the website. Running an aggregator against it likely falls outside that agreement. The operator supplies their own credentials and accepts the resulting account-restriction risk.
 
+## Native EasyNews provider
+
+The native provider is built into the aggregator and selected per indexer with `provider: easynews`. It is the primary EasyNews route and replaces the [bridge](#easynews-via-a-newznab-bridge) above, which remains available only as a transitional, configuration-only trial path. Nothing contacts EasyNews unless an enabled indexer declares `provider: easynews` and resolves its own credentials.
+
+### Configuring a native EasyNews indexer
+
+An EasyNews indexer accepts only `name`, `url`, `provider`, `enabled`, `timeoutMs`, `userAgent`, `proxyUrl`, `priority`, `easynews`, and `quotas`. `url` must be exactly `https://members.easynews.com`; the provider contacts only that host. When `provider` is omitted it defaults to `newznab`.
+
+The newznab-only keys `apiPath`, `catMode`, `catMap`, `grabHosts`, and `maxUpstreamLimit` are **rejected** on an EasyNews indexer, and an `easynews` settings object on a newznab indexer is rejected the same way; startup fails naming the unexpected key and the accepted keys for that provider.
+
+`proxyUrl` behaves as for a newznab indexer (see [Proxy and User-Agent precedence](#proxy-and-user-agent-precedence)): an indexer `proxyUrl` overrides `aggregator.proxyUrl`, an omitted key inherits the global proxy, and `""` forces a direct connection for that indexer. EasyNews requests carry HTTP Basic authentication credentials, so a proxy may be wanted for egress control; proxy URLs and their credentials are never logged.
+
+The `easynews` object is optional; all four settings are integers:
+
+| Field                    | Type             | Default | Meaning                                                                                                    |
+| ------------------------ | ---------------- | ------- | ---------------------------------------------------------------------------------------------------------- |
+| `pageSize`               | `integer 1–1000` | `1000`  | Items requested per EasyNews search page.                                                                  |
+| `maxPages`               | `integer 1–10`   | `3`     | Maximum EasyNews pages fetched per search.                                                                 |
+| `concurrency`            | `integer 1–2`    | `1`     | Maximum concurrent EasyNews requests for one account, per process.                                         |
+| `maxConsecutiveFailures` | `integer 1–10`   | `3`     | Consecutive EasyNews authentication or allowance failures that stop this indexer for the process lifetime. |
+
+#### Credentials
+
+EasyNews credentials live in `secrets.yaml` under `indexers[]` and are joined to config indexers by exact `name`. An EasyNews entry has the shape `{ name, username, password }`; a newznab entry has `{ name, apiKey }`. The two shapes cannot be mixed in one entry, and cross-provider keys are rejected: an EasyNews indexer whose entry carries `apiKey`, or a newznab indexer whose entry carries `username` or `password`, fails startup.
+
+An **enabled** indexer must resolve its provider's credentials at startup or startup fails: both `username` and `password` for EasyNews, a non-empty `apiKey` for newznab. A **disabled** indexer may omit them and is never queried. Secrets are never logged, returned, or written to metrics.
+
+#### Example
+
+```yaml
+# config.yaml
+indexers:
+  - name: easynews
+    provider: easynews
+    url: https://members.easynews.com
+    enabled: true
+    timeoutMs: 30000
+    priority: 40
+    easynews:
+      pageSize: 1000
+      maxPages: 3
+      concurrency: 1
+      maxConsecutiveFailures: 3
+```
+
+```yaml
+# secrets.yaml
+indexers:
+  - name: easynews
+    username: "replace-with-easynews-username"
+    password: "replace-with-easynews-password"
+```
+
+### Behaviour
+
+- The provider queries the EasyNews members' search endpoint (`/2.0/search/solr-search/advanced`) over HTTPS with HTTP Basic authentication and parses the JSON body regardless of the advertised content type.
+- Search supports multi-page retrieval: the effective page count is the smaller of the provider's `easynews.maxPages` and the aggregator's shared `aggregator.maxUpstreamPages`. The depth it contributes to `t=caps` `limits max` is `easynews.pageSize` multiplied by that page count; paging stops when the requested result window is filled, the page budget is reached, the shared `pagingBudgetMs` expires, or the service reports no further results.
+- For a television search the provider builds a season-and-episode-aware query (`SxxEyy`, compact `NxYY`, `E`/bare episode, and absolute forms combined in one expression) and accepts only rows matching the requested season and episode, including absolute episode numbering (matched only for a seasonless or season-one search).
+- Each EasyNews row maps onto the aggregator's normal result item, so deduplication, ordering, title normalisation, and language inference apply unchanged. Unusable rows (missing or unparseable identifier, extension, subject, or signature, or a season/episode mismatch) are dropped and counted in `aggregator_easynews_rows_dropped_total`; rows whose download reference is rejected are also dropped but are not counted in that metric (they are logged as `upstream search items dropped` with `droppedItems`).
+- The NZB is generated at **grab** time, not search time, because the upstream download signature expires. The signed grab token carries only a provider download reference (hash, filename, extension, signature), never EasyNews credentials. A stale signature (HTTP 404 or 410) is refreshed once by a targeted search and the NZB request is retried once; a second failure returns HTTP 500 with Newznab error code 900.
+- The resulting NZB contains standard message-id segments, so the client retrieves the postings over its own Usenet connection and needs no EasyNews credentials.
+
+### Operational limits
+
+- **Concurrency is per account, per process.** `easynews.concurrency` (1–2, default 1) caps concurrent EasyNews requests per EasyNews account (keyed by the resolved `username`/`password`, so two indexers configured with the same credentials share one limiter) and covers search pages, signature-refresh searches, and NZB retrieval. The effective limit for a shared account is the **highest** `concurrency` configured among the indexers using that account, so the operator's highest setting is honoured and adding a second indexer on the same account does not make the first one more restrictive. There is no cross-replica limit: running multiple replicas against one EasyNews account is not supported, because each process enforces the limit independently.
+- **Circuit breaker.** After `easynews.maxConsecutiveFailures` (1–10, default 3) consecutive authentication (HTTP 401/403) or allowance (empty search response body) failures, the provider stops querying EasyNews for that indexer for the lifetime of the process. The state is exposed as `aggregator_easynews_stopped{indexer}` (1 while stopped) and clears only on process restart; the breaker never resets within the process lifetime. Transient transport and parse failures do not trip it. A stopped indexer's search outcome reports `reason: "provider_stopped"`, not `quota_exhausted`, and stopping itself does not mark any quota exhausted — a stop means the credentials are the problem, while the quota window stays intact (grabs fail with `grab failed` and `reason: "provider_stopped"`).
+- **Allowance exhaustion.** When EasyNews signals that the account's request allowance is exhausted (an empty search response body), the aggregator marks the indexer's `api` quota exhausted (when `quotas` is configured) and classifies the outcome as `quota_exhausted`; the next search skips that indexer with `reason: "quota_api"` until the quota window resets. This failure also counts toward `maxConsecutiveFailures`, so repeated allowance failures trip the circuit breaker; once it trips, the stopped state takes precedence and later searches report `provider_stopped`.
+- **Unofficial upstream service.** The EasyNews members' endpoints are private and unversioned, so their response shape can change without notice. Rows that cannot be understood are dropped and counted, and a malformed response fails only that indexer.
+- Per-indexer `quotas` still apply: each EasyNews search page counts as one `api` unit, and a grab (including a signature-refresh search) consumes quota as described under [Indexer quotas](#indexer-quotas). See [`observability.md`](observability.md#easynews-provider-metrics) for the EasyNews metric families and [`troubleshooting.md`](troubleshooting.md#easynews-provider-stopped) for the failure modes.
+
+### Terms of service
+
+EasyNews's own agreement permits use by newsreaders and on the website. Running an aggregator against it likely falls outside that agreement. The operator supplies their own credentials and accepts the resulting account-restriction risk. No EasyNews credential is bundled, defaulted, or shared between indexers.
+
 ## Fail-fast startup validation
 
 The process logs `startup failed` and exits with code 1 **before binding any port** when any of the following occur:
@@ -408,7 +482,8 @@ The process logs `startup failed` and exits with code 1 **before binding any por
 - An unknown key appears at any level of `config.yaml` or `secrets.yaml` (typos, misplaced settings): the error names the path, the unexpected key, and the accepted keys for that object. Only keys prefixed `x-` or `_` are ignored (stripped recursively before validation).
 - Legacy quota key shapes are rejected with a targeted hint: `indexers[].api` / `indexers[].nzb` must be nested under `quotas`, `aggregator.api` / `aggregator.nzb` belong under `aggregator.quotaDefaults`, and `limit: "unlimited"` / `limit: null` must use `api: unlimited` / `nzb: unlimited`.
 - Duplicate or blank indexer `name` in config, or duplicate/blank indexer `name` in secrets (`indexers[].name`).
-- A configured enabled indexer has no matching non-empty `apiKey` in secrets.
+- A configured enabled indexer has no matching non-empty `apiKey` in secrets, or an enabled `provider: easynews` indexer has no matching non-empty `username` and `password`.
+- An indexer sets a key its provider does not accept (`apiPath`, `catMode`, `catMap`, `grabHosts`, `maxUpstreamLimit`, or `easynews`), an EasyNews indexer's `url` is not exactly `https://members.easynews.com`, or a secrets entry uses the other provider's credential keys or mixes `apiKey` with `username`/`password`.
 - `auth.apiKeys` is empty or contains a blank key.
 - `grabSecret` is missing, empty, or shorter than 32 characters (no ephemeral secret is generated).
 - `PORT` is not an integer from 1 to 65535, `logging.level`/`LOG_LEVEL` is not `debug|info|warn|error`, or `logging.logTitles` is not a boolean.

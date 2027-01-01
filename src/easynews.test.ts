@@ -326,3 +326,48 @@ test("unparseable search JSON records invalid_response and fails the request", a
   expect(registry.get("aggregator_indexer_requests_total", ["easy", "success"])).toBe(1);
   expect(registry.get("aggregator_indexer_errors_total", ["easy", "invalid_response"])).toBe(1);
 });
+
+test("client applies the configured proxy to search and NZB requests and omits it when direct", async () => {
+  const proxyUrl = "http://proxy-user:proxy-pass@proxy.example:8080";
+  const search = capturingFetch(SEARCH_FIXTURE_TEXT, "text/html; charset=utf-8");
+  const client = createEasynewsClient({
+    username: "fixture-user",
+    password: "fixture-pass",
+    fetch: search.fetch,
+    proxyUrl,
+  });
+  await client.search({ query: "x", pageSize: 10, page: 1, timeoutMs: 1000 });
+  expect(search.requests).toHaveLength(1);
+  expect((search.requests[0].init as RequestInit & { proxy?: string }).proxy).toBe(proxyUrl);
+
+  const nzb = capturingFetch(NZB_FIXTURE_TEXT, "text/nzb");
+  const nzbClient = createEasynewsClient({
+    username: "fixture-user",
+    password: "fixture-pass",
+    fetch: nzb.fetch,
+    proxyUrl,
+  });
+  await nzbClient.fetchNzb({
+    items: [
+      {
+        hash: "a".repeat(45),
+        filename: "Fake.Show.S01E02",
+        extension: ".mkv",
+        sig: "FAKE|SIG|VALUE",
+      },
+    ],
+    timeoutMs: 1000,
+  });
+  expect(nzb.requests).toHaveLength(1);
+  expect((nzb.requests[0].init as RequestInit & { proxy?: string }).proxy).toBe(proxyUrl);
+
+  const direct = capturingFetch(SEARCH_FIXTURE_TEXT, "text/html; charset=utf-8");
+  const directClient = createEasynewsClient({
+    username: "fixture-user",
+    password: "fixture-pass",
+    fetch: direct.fetch,
+  });
+  await directClient.search({ query: "x", pageSize: 10, page: 1, timeoutMs: 1000 });
+  expect(direct.requests).toHaveLength(1);
+  expect("proxy" in direct.requests[0].init).toBe(false);
+});

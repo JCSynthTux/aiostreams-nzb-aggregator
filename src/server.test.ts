@@ -12,7 +12,7 @@ import {
 import { createLogger, type LogLevel, type WritableSink } from "./logger";
 import type { AggregatorMetrics, MetricsRegistry } from "./metrics";
 import { xmlEscape } from "./newznab";
-import type { ProviderOverrides, UpstreamProvider } from "./provider";
+import type { ProviderGrabRequest, ProviderOverrides, UpstreamProvider } from "./provider";
 import { type App, type AppDeps, createApp, createRuntimeDeps } from "./server";
 
 const CLIENT_KEY = "client-key";
@@ -1322,4 +1322,52 @@ test("request log marks partial paging with pages and upstreamTotal", async () =
   } finally {
     await upstream.stop();
   }
+});
+
+test("t=get dispatches a provider reference token to the resolved provider", async () => {
+  const indexer = makeIndexer(EASYNEWS_BASE_URL, {
+    name: "beta",
+    provider: "easynews",
+    apiKey: "",
+    username: "easy-user",
+    password: "easy-pass",
+  });
+  const calls: ProviderGrabRequest[] = [];
+  const provider: UpstreamProvider = {
+    indexer,
+    supportsCategories: false,
+    usesNewznabQueryParameters: false,
+    achievableDepth: () => 0,
+    async search() {
+      return { items: [], status: "success", fetchedPages: 0 };
+    },
+    async grab(request) {
+      calls.push(request);
+      return {
+        ok: true,
+        status: 200,
+        headers: {
+          "Content-Type": "application/x-nzb",
+          "Content-Disposition": 'attachment; filename="provider.nzb"',
+        },
+        body: new Blob(["PROVIDER-NZB"]).stream(),
+      };
+    },
+  };
+  const harness = createHarness(makeConfig({ indexers: [indexer] }), {
+    providerOverrides: new Map([["beta", provider]]),
+  });
+  const token = harness.deps.grab.signReference({
+    indexer,
+    reference: "v1.provider.reference",
+  });
+  const response = await harness.app.request(
+    `/api?t=get&guid=${encodeURIComponent(token)}&apikey=${CLIENT_KEY}`,
+  );
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("application/x-nzb");
+  expect(response.headers.get("content-disposition")).toBe('attachment; filename="provider.nzb"');
+  expect(await response.text()).toBe("PROVIDER-NZB");
+  expect(calls).toHaveLength(1);
+  expect(calls[0].reference).toBe("v1.provider.reference");
 });

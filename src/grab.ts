@@ -3,6 +3,7 @@ import type { ResolvedIndexer, RuntimeConfig } from "./config";
 import { type Logger, sanitizeUpstreamDetail } from "./logger";
 import type { AggregatorMetrics, UpstreamErrorReason } from "./metrics";
 import { errorXml, isQuotaExhaustedNewznabError, parseNewznabErrorXml } from "./newznab";
+import type { ProviderOverrides, UpstreamProvider } from "./provider";
 import { type QuotaDecision, type QuotaManager, quotaLimitLabel } from "./quota";
 import { formatInTimezone, type QuotaUnit } from "./quota-window";
 import {
@@ -12,6 +13,8 @@ import {
   type UpstreamClient,
   UpstreamError,
 } from "./upstream-client";
+
+export const MAX_GRAB_TOKEN_LENGTH = 2048;
 
 export type GrabTokenErrorReason =
   "malformed" | "signature" | "expired" | "invalid_payload" | "scheme" | "indexer" | "origin";
@@ -26,9 +29,19 @@ export class GrabTokenError extends Error {
   }
 }
 
-export interface VerifiedGrabTarget {
+/** A signed grab target: either an upstream URL or a provider-owned reference. */
+export type GrabTarget =
+  { kind: "url"; url: string | URL } | { kind: "reference"; reference: string };
+
+export type VerifiedGrabTarget =
+  | { kind: "url"; indexer: ResolvedIndexer; url: URL }
+  | { kind: "reference"; indexer: ResolvedIndexer; reference: string };
+
+export interface BuildGrabEnclosureUrlInput {
   indexer: ResolvedIndexer;
-  url: URL;
+  publicOrigin: string;
+  callerKey: string;
+  target: GrabTarget;
 }
 
 export interface GrabSuccess {
@@ -53,12 +66,17 @@ export interface GrabServiceDeps {
   upstream: UpstreamClient;
   /** Optional quota manager; absent when no quotas are configured. */
   quotas?: QuotaManager;
+  /** Resolved providers keyed by indexer name; used to dispatch grabs to provider protocols. */
+  providers?: ProviderOverrides;
   /** Returns milliseconds since the Unix epoch. */
   now?: () => number;
 }
 
 export interface GrabService {
   signTarget(input: { indexer: ResolvedIndexer; url: string | URL }): string;
+  signReference(input: { indexer: ResolvedIndexer; reference: string }): string;
+  /** Turn a grab target into the aggregator's signed enclosure URL. */
+  buildEnclosureUrl(input: BuildGrabEnclosureUrlInput): string;
   verifyToken(token: string): VerifiedGrabTarget | GrabTokenError;
   handleGrab(
     token: string | null | undefined,
@@ -280,7 +298,7 @@ function resolveInBandQuotaUnit(description: string): QuotaUnit {
   return "api";
 }
 
-function quotaExceededDescription(unit: QuotaUnit, decision: QuotaDecision | null): string {
+export function quotaExceededDescription(unit: QuotaUnit, decision: QuotaDecision | null): string {
   if (decision !== null) {
     const resetsAt = formatInTimezone(decision.resetsAt, decision.timezone);
     return `Indexer quota exceeded (${unit}); resets at ${resetsAt}`;
@@ -305,45 +323,104 @@ function deriveFilename(headers: Headers, finalUrl: URL): string {
   return sanitizeFilename(undefined);
 }
 
+function encodeGrabEnclosureUrl(publicOrigin: string, callerKey: string, token: string): string {
+  const base = publicOrigin.replace(/\/+$/u, "");
+  const encodedToken = encodeURIComponent(token);
+  return `${base}/api?t=get&guid=${encodedToken}&id=${encodedToken}&apikey=${encodeURIComponent(callerKey)}`;
+}
+
+function lookupProvider(
+  providers: ProviderOverrides | undefined,
+  indexerName: string,
+): UpstreamProvider | undefined {
+  if (providers === undefined) {
+    return undefined;
+  }
+  if (typeof (providers as ReadonlyMap<string, UpstreamProvider>).get === "function") {
+    return (providers as ReadonlyMap<string, UpstreamProvider>).get(indexerName);
+  }
+  return (providers as Readonly<Record<string, UpstreamProvider>>)[indexerName];
+}
+
+function configuredProvider(indexer: ResolvedIndexer): string {
+  return indexer.provider ?? "newznab";
+}
+
 export function createGrabService(deps: GrabServiceDeps): GrabService {
   const { config, metrics, logger, upstream, quotas } = deps;
   const nowMs = (): number => (deps.now ? deps.now() : Date.now());
 
-  const signTarget = (input: { indexer: ResolvedIndexer; url: string | URL }): string => {
-    const { indexer } = input;
-    let target: URL;
-    try {
-      target = input.url instanceof URL ? new URL(input.url.href) : new URL(input.url);
-    } catch {
-      throw new GrabTokenError("malformed", "Invalid grab target URL");
-    }
-    if (target.protocol !== "http:" && target.protocol !== "https:") {
-      throw new GrabTokenError("scheme", "Invalid grab target scheme");
-    }
-    target.username = "";
-    target.password = "";
-    target.searchParams.delete("apikey");
-    target.hash = "";
-
-    const configuredOrigin = new URL(indexer.url);
-    if (!isTrustedUpstreamUrl(target, configuredOrigin, indexer.grabHosts ?? [])) {
-      throw new GrabTokenError("origin", "Grab target origin mismatch");
-    }
-
+  const signGrabTarget = (input: { indexer: ResolvedIndexer; target: GrabTarget }): string => {
+    const { indexer, target } = input;
     const exp = Math.floor(nowMs() / 1000 + config.aggregator.grabLinkTtlHours * 3600);
-    const payload = JSON.stringify({
-      indexer: indexer.name,
-      url: target.href,
-      exp,
-    });
+    let payload: string;
+    if (target.kind === "url") {
+      if (configuredProvider(indexer) !== "newznab") {
+        throw new GrabTokenError(
+          "invalid_payload",
+          "Grab target URL is not valid for this provider",
+        );
+      }
+      let parsed: URL;
+      try {
+        parsed = target.url instanceof URL ? new URL(target.url.href) : new URL(target.url);
+      } catch {
+        throw new GrabTokenError("malformed", "Invalid grab target URL");
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new GrabTokenError("scheme", "Invalid grab target scheme");
+      }
+      parsed.username = "";
+      parsed.password = "";
+      parsed.searchParams.delete("apikey");
+      parsed.hash = "";
+
+      const configuredOrigin = new URL(indexer.url);
+      if (!isTrustedUpstreamUrl(parsed, configuredOrigin, indexer.grabHosts ?? [])) {
+        throw new GrabTokenError("origin", "Grab target origin mismatch");
+      }
+      payload = JSON.stringify({ indexer: indexer.name, url: parsed.href, exp });
+    } else {
+      if (configuredProvider(indexer) === "newznab") {
+        throw new GrabTokenError(
+          "invalid_payload",
+          "Grab reference is not valid for this provider",
+        );
+      }
+      if (typeof target.reference !== "string" || target.reference.length === 0) {
+        throw new GrabTokenError("invalid_payload", "Invalid download reference");
+      }
+      payload = JSON.stringify({ indexer: indexer.name, ref: target.reference, exp });
+    }
     const payloadPart = base64UrlEncode(payload);
     const signature = createHmac("sha256", config.grabSecret).update(payloadPart).digest();
-    return `${payloadPart}.${base64UrlEncode(signature)}`;
+    const token = `${payloadPart}.${base64UrlEncode(signature)}`;
+    if (token.length > MAX_GRAB_TOKEN_LENGTH) {
+      throw new GrabTokenError("invalid_payload", "Grab token exceeds maximum length");
+    }
+    return token;
+  };
+
+  const signTarget = (input: { indexer: ResolvedIndexer; url: string | URL }): string =>
+    signGrabTarget({ indexer: input.indexer, target: { kind: "url", url: input.url } });
+
+  const signReference = (input: { indexer: ResolvedIndexer; reference: string }): string =>
+    signGrabTarget({
+      indexer: input.indexer,
+      target: { kind: "reference", reference: input.reference },
+    });
+
+  const buildEnclosureUrl = (input: BuildGrabEnclosureUrlInput): string => {
+    const token = signGrabTarget({ indexer: input.indexer, target: input.target });
+    return encodeGrabEnclosureUrl(input.publicOrigin, input.callerKey, token);
   };
 
   const verifyToken = (token: string): VerifiedGrabTarget | GrabTokenError => {
     if (typeof token !== "string" || token.length === 0) {
       return new GrabTokenError("malformed");
+    }
+    if (token.length > MAX_GRAB_TOKEN_LENGTH) {
+      return new GrabTokenError("malformed", "Grab token too long");
     }
     const parts = token.split(".");
     if (parts.length !== 2 || parts[0].length === 0 || parts[1].length === 0) {
@@ -377,16 +454,37 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
     if (!isRecord(payload)) {
       return new GrabTokenError("invalid_payload");
     }
-    const { indexer: indexerName, url: rawUrl, exp } = payload;
+    const indexerName = payload.indexer;
+    const exp = payload.exp;
     if (
       typeof indexerName !== "string" ||
       indexerName.length === 0 ||
-      typeof rawUrl !== "string" ||
-      rawUrl.length === 0 ||
       typeof exp !== "number" ||
       !Number.isFinite(exp)
     ) {
       return new GrabTokenError("invalid_payload");
+    }
+
+    const hasUrl = Object.hasOwn(payload, "url") && payload.url !== undefined;
+    const hasRef =
+      (Object.hasOwn(payload, "ref") && payload.ref !== undefined) ||
+      (Object.hasOwn(payload, "reference") && payload.reference !== undefined);
+    if (hasUrl === hasRef) {
+      return new GrabTokenError("invalid_payload");
+    }
+    let rawUrl: string | undefined;
+    let rawRef: string | undefined;
+    if (hasUrl) {
+      if (typeof payload.url !== "string" || payload.url.length === 0) {
+        return new GrabTokenError("invalid_payload");
+      }
+      rawUrl = payload.url;
+    } else {
+      const candidate = payload.ref !== undefined ? payload.ref : payload.reference;
+      if (typeof candidate !== "string" || candidate.length === 0) {
+        return new GrabTokenError("invalid_payload");
+      }
+      rawRef = candidate;
     }
 
     const nowSeconds = Math.floor(nowMs() / 1000);
@@ -394,9 +492,21 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
       return new GrabTokenError("expired", "Grab token expired");
     }
 
+    const indexer = config.indexers.find((candidate) => candidate.name === indexerName);
+    if (!indexer?.enabled) {
+      return new GrabTokenError("indexer", "Grab indexer unavailable");
+    }
+
+    if (rawRef !== undefined) {
+      if (configuredProvider(indexer) === "newznab") {
+        return new GrabTokenError("invalid_payload", "Grab reference not valid for this provider");
+      }
+      return { kind: "reference", indexer, reference: rawRef };
+    }
+
     let target: URL;
     try {
-      target = new URL(rawUrl);
+      target = new URL(rawUrl as string);
     } catch {
       return new GrabTokenError("invalid_payload");
     }
@@ -406,41 +516,21 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
     if (target.username !== "" || target.password !== "") {
       return new GrabTokenError("invalid_payload");
     }
-
-    const indexer = config.indexers.find((candidate) => candidate.name === indexerName);
-    if (!indexer?.enabled) {
-      return new GrabTokenError("indexer", "Grab indexer unavailable");
+    if (configuredProvider(indexer) !== "newznab") {
+      return new GrabTokenError("invalid_payload", "Grab target URL not valid for this provider");
     }
     const configuredOrigin = new URL(indexer.url);
     if (!isTrustedUpstreamUrl(target, configuredOrigin, indexer.grabHosts ?? [])) {
       return new GrabTokenError("origin", "Grab target origin rejected");
     }
 
-    return { indexer, url: target };
+    return { kind: "url", indexer, url: target };
   };
 
-  const handleGrab = async (
-    token: string | null | undefined,
+  const handleUrlGrab = async (
+    verified: Extract<VerifiedGrabTarget, { kind: "url" }>,
     opts: { signal?: AbortSignal } = {},
   ): Promise<GrabResult> => {
-    if (token === undefined || token === null || token === "") {
-      return {
-        ok: false,
-        status: 400,
-        errorXml: errorXml(200, "Missing parameter: guid"),
-      };
-    }
-
-    const verified = verifyToken(token);
-    if (verified instanceof GrabTokenError) {
-      logger.warn("grab token rejected", { reason: verified.reason });
-      return {
-        ok: false,
-        status: 400,
-        errorXml: errorXml(900, "Invalid or expired grab token"),
-      };
-    }
-
     const { indexer, url } = verified;
     const startedAt = Date.now();
 
@@ -639,8 +729,62 @@ export function createGrabService(deps: GrabServiceDeps): GrabService {
     }
   };
 
+  const handleGrab = async (
+    token: string | null | undefined,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<GrabResult> => {
+    if (token === undefined || token === null || token === "") {
+      return {
+        ok: false,
+        status: 400,
+        errorXml: errorXml(200, "Missing parameter: guid"),
+      };
+    }
+
+    const verified = verifyToken(token);
+    if (verified instanceof GrabTokenError) {
+      logger.warn("grab token rejected", { reason: verified.reason });
+      return {
+        ok: false,
+        status: 400,
+        errorXml: errorXml(900, "Invalid or expired grab token"),
+      };
+    }
+
+    const provider = lookupProvider(deps.providers, verified.indexer.name);
+    if (verified.kind === "reference") {
+      if (provider === undefined) {
+        metrics.indexerErrorsTotal.inc(verified.indexer.name, "invalid_response");
+        logger.warn("grab failed", {
+          indexer: verified.indexer.name,
+          reason: "invalid_response",
+          detail: "No provider available for download reference",
+        });
+        return {
+          ok: false,
+          status: 500,
+          errorXml: errorXml(900, "Upstream grab failed"),
+        };
+      }
+      return provider.grab({
+        reference: verified.reference,
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      });
+    }
+
+    if (provider === undefined) {
+      return handleUrlGrab(verified, opts);
+    }
+    return provider.grab({
+      token,
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    });
+  };
+
   return {
     signTarget,
+    signReference,
+    buildEnclosureUrl,
     verifyToken,
     handleGrab,
   };
