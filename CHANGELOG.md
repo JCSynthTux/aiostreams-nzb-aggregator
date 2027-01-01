@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.14.1] - 2027-01-01
+
+### Fixed
+
+- **easynews:** title EasyNews results with the posting filename ([d2a8dee](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/d2a8dee0de1d30986f4ce6d2a13955fb63800995))
+
 ## [0.14.0] - 2027-01-01
 
 ### Added
