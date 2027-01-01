@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 This file is generated automatically from Conventional Commits by the release workflow. Do not edit it by hand.
 
+## [0.14.0] - 2027-01-01
+
+### Added
+
+- **config:** make the quota store timeout configurable ([4e32127](https://github.com/JCSynthTux/aiostreams-nzb-aggregator/commit/4e32127ed85366b4b12db68014a0846f2f09c1e8))
+
 ## [0.13.0] - 2027-01-01
 
 ### Added
